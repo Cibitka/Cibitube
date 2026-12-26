@@ -32,6 +32,12 @@ roxmltree = "0.19" # безопасный парсинг TTML XML
 zbus = "4.4"
 unicode-width = "0.1"
 ab_glyph = "0.2"
+ksni = { version = "0.3.7", default-features = false, features = ["async-io"] }
+raw-window-handle = "0.6"
+winit = { version = "0.30", default-features = false, features = ["x11"] }
+
+[target.'cfg(windows)'.dependencies]
+tokio = { version = "1.40", features = ["net"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

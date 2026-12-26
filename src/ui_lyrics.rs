@@ -217,7 +217,7 @@ impl MetrolistApp {
                 }
             }
         }
-        ui.label(job);
+        ui.add(egui::Label::new(job).wrap());
     }
 
     pub(crate) fn render_highlighted_lyric_line(
@@ -336,13 +336,22 @@ impl MetrolistApp {
         }
         let original = self.lyric_track_offset();
         let mut seconds = original as f64 / 1000.0;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(crate::i18n::text("Поправка трека"))
-                .on_hover_text(crate::i18n::text(
-                "Прибавляется к общему сдвигу и автоматически восстанавливается для этого трека.",
-            ));
-            ui.spacing_mut().button_padding.x = 5.0;
-            let control_size = egui::vec2(72.0, 26.0);
+        // Keep a full lyric line visible beside a large pet in the compact player.
+        let inline_label = ui.available_width() >= 360.0;
+        if !inline_label {
+            ui.label(crate::i18n::text("Поправка трека"));
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if inline_label {
+                ui.label(crate::i18n::text("Поправка трека")).on_hover_text(crate::i18n::text(
+                    "Прибавляется к общему сдвигу и автоматически восстанавливается для этого трека.",
+                ));
+            }
+            ui.spacing_mut().button_padding.x = 4.0;
+            let width = ((ui.available_width() - 12.0) / 4.0).clamp(32.0, 72.0);
+            ui.spacing_mut().interact_size.x = width;
+            let control_size = egui::vec2(width, 26.0);
             if ui
                 .add_sized(control_size, egui::Button::new(crate::i18n::text("−0,5")))
                 .clicked()

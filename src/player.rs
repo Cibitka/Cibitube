@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -12,6 +12,43 @@ use std::time::{Duration, Instant};
 
 type IpcReader = Box<dyn Read + Send>;
 type IpcWriter = Box<dyn Write + Send>;
+
+// These adapters run on the dedicated reader and writer threads, outside Tokio.
+#[cfg(windows)]
+struct MpvPipe(
+    Arc<tokio::net::windows::named_pipe::NamedPipeClient>,
+    tokio::runtime::Handle,
+);
+
+#[cfg(windows)]
+impl Read for MpvPipe {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            self.1.block_on(self.0.readable())?;
+            match self.0.try_read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Write for MpvPipe {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        loop {
+            self.1.block_on(self.0.writable())?;
+            match self.0.try_write(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 struct PreparedStream {
     source: String,
@@ -29,6 +66,7 @@ pub enum PlaybackEvent {
 const FIRST_LOAD_REQUEST: u64 = 10_000;
 
 pub struct AudioPlayer {
+    repaint_context: Arc<Mutex<Option<eframe::egui::Context>>>,
     gain: Mutex<(f64, f64)>,
     audio_filters: Mutex<Option<(bool, bool, bool)>>,
     audio_pulse: Arc<Mutex<(f32, Instant)>>,
@@ -103,19 +141,16 @@ impl AudioPlayer {
 
             #[cfg(windows)]
             {
-                // ОДИН хэндл на чтение и запись (mpv шлёт события тому же клиенту, что подписался)
-                if let Ok(file) = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(sock_path)
+                // Use overlapped I/O so an idle read never blocks a playback command.
+                if let Ok(pipe) =
+                    tokio::net::windows::named_pipe::ClientOptions::new().open(sock_path)
                 {
-                    let reader = file.try_clone().map_err(|e| {
-                        crate::localized_format!(
-                            "Не удалось клонировать канал mpv: {e}",
-                            "Could not clone the mpv pipe: {e}"
-                        )
-                    })?;
-                    return Ok((Box::new(reader), Box::new(file)));
+                    let pipe = Arc::new(pipe);
+                    let rt = tokio::runtime::Handle::current();
+                    return Ok((
+                        Box::new(MpvPipe(pipe.clone(), rt.clone())),
+                        Box::new(MpvPipe(pipe, rt)),
+                    ));
                 }
             }
 
@@ -127,11 +162,6 @@ impl AudioPlayer {
         Err(crate::i18n::text("Таймаут подключения к IPC mpv (5 сек).").to_string())
     }
 
-    /// Совместимый конструктор (как раньше, без аргументов).
-    pub fn new() -> Result<Self, String> {
-        Self::with_volume(80.0)
-    }
-
     /// Конструктор с начальной громкостью из настроек.
     pub fn with_volume(initial_volume: f64) -> Result<Self, String> {
         let volume = initial_volume.clamp(0.0, 100.0);
@@ -139,13 +169,13 @@ impl AudioPlayer {
         #[cfg(unix)]
         let _ = std::fs::remove_file(&sock_path);
 
-        let mut mpv_cmd = Command::new("mpv");
+        let mut mpv_cmd = crate::background_command("mpv");
         mpv_cmd
             .arg("--idle=yes")
             .arg("--no-video")
             .arg("--audio-client-name=Cibitube")
             .arg(format!("--input-ipc-server={}", sock_path.display()))
-            .arg("--ytdl-format=bestaudio/best")
+            .arg("--ytdl-format=bestaudio[protocol=https]/bestaudio/best")
             .arg("--keep-open=no")
             .arg("--network-timeout=15")
             .arg("--cache=yes")
@@ -189,6 +219,7 @@ impl AudioPlayer {
             volume,
         }));
         let (playback_tx, playback_events) = mpsc::channel();
+        let repaint_context = Arc::new(Mutex::new(None::<eframe::egui::Context>));
         let mpv_died = Arc::new(AtomicBool::new(false));
 
         // Поток записи команд
@@ -205,7 +236,19 @@ impl AudioPlayer {
         let died_clone = Arc::clone(&mpv_died);
         let audio_pulse = Arc::new(Mutex::new((0.0_f32, Instant::now())));
         let pulse = Arc::clone(&audio_pulse);
+        let repaint = Arc::clone(&repaint_context);
         thread::spawn(move || {
+            let notify = || {
+                if let Ok(context) = repaint.lock() {
+                    if let Some(ctx) = context.as_ref() {
+                        ctx.request_repaint();
+                    }
+                }
+            };
+            let send_event = |event| {
+                let _ = playback_tx.send(event);
+                notify();
+            };
             let mut average = None::<f32>;
             let mut load = None;
             let mut playing_entry = None;
@@ -248,8 +291,7 @@ impl AudioPlayer {
                         let error = val["error"]
                             .as_str()
                             .unwrap_or(crate::i18n::text("ошибка команды mpv"));
-                        let _ =
-                            playback_tx.send((request, PlaybackEvent::Failed(error.to_owned())));
+                        send_event((request, PlaybackEvent::Failed(error.to_owned())));
                     }
                     // Modern mpv returns the entry ID from loadfile; the following property
                     // request also supports builds that omit data from the loadfile reply.
@@ -263,7 +305,7 @@ impl AudioPlayer {
                         load = Some((entry, request));
                         early_events.retain(|(id, event)| {
                             if *id == entry {
-                                let _ = playback_tx.send((request, event.clone()));
+                                send_event((request, event.clone()));
                             }
                             *id > entry
                         });
@@ -272,6 +314,9 @@ impl AudioPlayer {
                 let (entry, event) = match val["event"].as_str() {
                     Some("file-loaded") => (playing_entry, Some(PlaybackEvent::Loaded)),
                     Some("end-file") => {
+                        if playing_entry == val["playlist_entry_id"].as_i64() {
+                            playing_entry = None;
+                        }
                         let event = match val["reason"].as_str() {
                             Some("eof") => Some(PlaybackEvent::Ended),
                             Some("error") => Some(PlaybackEvent::Failed(
@@ -288,7 +333,7 @@ impl AudioPlayer {
                 };
                 if let (Some(entry), Some(event)) = (entry, event) {
                     if let Some((_, request)) = load.filter(|(id, _)| *id == entry) {
-                        let _ = playback_tx.send((request, event));
+                        send_event((request, event));
                     } else {
                         if early_events.len() == 8 {
                             early_events.remove(0);
@@ -312,7 +357,8 @@ impl AudioPlayer {
                                     lock.duration_secs = d;
                                 }
                             }
-                            "pause" => {
+                            // mpv also reports pause=false while idle, before the first load.
+                            "pause" if playing_entry.is_some() => {
                                 if let Some(p) = data.as_bool() {
                                     lock.is_playing = !p;
                                 }
@@ -320,10 +366,14 @@ impl AudioPlayer {
                             _ => {}
                         }
                     }
+                    if name == "pause" || name == "duration" {
+                        notify();
+                    }
                 }
             }
             // Ошибка чтения ИЛИ обычный EOF = mpv закрыл канал
             died_clone.store(true, Ordering::SeqCst);
+            notify();
         });
 
         for (id, prop) in [(1, "time-pos"), (2, "duration"), (3, "pause")] {
@@ -334,6 +384,7 @@ impl AudioPlayer {
             .send(serde_json::json!({ "command": ["set_property", "volume", volume] }).to_string());
 
         Ok(Self {
+            repaint_context,
             gain: Mutex::new((volume, 1.0)),
             audio_filters: Mutex::new(None),
             audio_pulse,
@@ -347,6 +398,12 @@ impl AudioPlayer {
             playback_events,
             mpv_died,
         })
+    }
+
+    pub fn set_repaint_context(&self, ctx: &eframe::egui::Context) {
+        if let Ok(mut context) = self.repaint_context.lock() {
+            *context = Some(ctx.clone());
+        }
     }
 
     /// Жив ли процесс mpv (для показа ошибки / перезапуска в UI).
@@ -375,7 +432,7 @@ impl AudioPlayer {
         let busy = Arc::clone(&self.preparing_stream);
         tokio::task::spawn_blocking(move || {
             let executable = Self::resolve_ytdl_binary().unwrap_or_else(|| PathBuf::from("yt-dlp"));
-            let direct_url = Command::new(executable)
+            let direct_url = crate::background_command(executable)
                 .args([
                     "--no-playlist",
                     "--no-warnings",
@@ -437,6 +494,12 @@ impl AudioPlayer {
         self.load_url(url, start_gain, false);
     }
 
+    pub fn discard_prepared_stream(&self) {
+        if let Ok(mut slot) = self.prepared_stream.lock() {
+            *slot = None;
+        }
+    }
+
     pub fn load_url(&self, url: &str, start_gain: f64, paused: bool) {
         let request = self.load_request.fetch_add(2, Ordering::SeqCst) + 2;
         self.set_fade_gain(start_gain);
@@ -488,6 +551,13 @@ impl AudioPlayer {
                 if !matches!(event, PlaybackEvent::Loaded) {
                     if let Ok(mut info) = self.info.lock() {
                         info.is_playing = false;
+                    }
+                }
+                // Several events can arrive before one UI frame. Ensure the next
+                // queued event is processed without waiting for the fallback poll.
+                if let Ok(context) = self.repaint_context.lock() {
+                    if let Some(ctx) = context.as_ref() {
+                        ctx.request_repaint();
                     }
                 }
                 Some(event)
@@ -619,6 +689,8 @@ mod tests {
         std::fs::write(&audio, wav).unwrap();
 
         let player = AudioPlayer::with_volume(0.0).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        assert!(!player.info.lock().unwrap().is_playing);
         let missing = files.path().join("missing.wav");
         player.play_url(missing.to_str().unwrap(), 1.0);
         assert!(matches!(wait_for_event(&player), PlaybackEvent::Failed(_)));

@@ -3,6 +3,17 @@ use crate::browser_auth::BrowserAuth;
 use crate::discord::DiscordStatus;
 use eframe::egui::{self, pos2, Color32, Rect, RichText, Rounding, Stroke, Vec2};
 
+fn sign_in_browser() -> &'static str {
+    static NAME: std::sync::LazyLock<&str> = std::sync::LazyLock::new(|| {
+        if BrowserAuth::cibifox_profile().is_some() {
+            "Cibifox"
+        } else {
+            "Firefox"
+        }
+    });
+    *NAME
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FlagKind {
     Russia,
@@ -149,7 +160,11 @@ impl MetrolistApp {
                 ui.heading(title);
                 ui.add_space(8.0);
                 let mut text = egui::text::LayoutJob::default();
-                for (index, segment) in description.split('|').enumerate() {
+                for (index, segment) in description
+                    .replace("Firefox", sign_in_browser())
+                    .split('|')
+                    .enumerate()
+                {
                     let color = if index % 2 == 0 {
                         Color32::WHITE
                     } else {
@@ -486,7 +501,7 @@ impl MetrolistApp {
                                 ui.add_space(8.0);
                             }
 
-                            if ui.button(crate::i18n::text("Переподключить через Firefox")).clicked() {
+                            if ui.button(crate::i18n::text("Переподключить через Firefox").replace("Firefox", sign_in_browser())).clicked() {
                                 self.connect_youtube(None, BrowserAuth::firefox_sessions);
                             }
 
@@ -510,7 +525,8 @@ impl MetrolistApp {
                             ui.label(RichText::new(crate::i18n::text("Вход позволяет слушать ваши плейлисты, синхронизировать лайки и рекомендации с YouTube Music.")).size(12.0).weak());
                             ui.add_space(8.0);
 
-                            let ff_btn = egui::Button::new(RichText::new(crate::i18n::text("Войти через Firefox в один клик")).size(13.0).strong().color(Color32::WHITE))
+                            let browser = sign_in_browser();
+                            let ff_btn = egui::Button::new(RichText::new(crate::i18n::text("Войти через Firefox в один клик").replace("Firefox", browser)).size(13.0).strong().color(Color32::WHITE))
                                 .fill(Color32::from_rgb(234, 88, 12))
                                 .rounding(Rounding::same(8.0));
 
@@ -518,7 +534,7 @@ impl MetrolistApp {
                                 self.connect_youtube(None, BrowserAuth::firefox_sessions);
                             }
                             ui.add_space(4.0);
-                            ui.label(RichText::new(crate::i18n::text("Использует активную сессию YouTube Music в Firefox и предлагает доступные аккаунты.")).size(11.0).weak());
+                            ui.label(RichText::new(crate::i18n::text("Использует активную сессию YouTube Music в Firefox и предлагает доступные аккаунты.").replace("Firefox", browser)).size(11.0).weak());
 
                         }
 
@@ -531,7 +547,7 @@ impl MetrolistApp {
                             });
                             ui.label(crate::i18n::text("2. Нажми F12, открой вкладку «Сеть», введи browse в фильтр и нажми «Библиотека» на сайте."));
                             ui.label(crate::i18n::text("3. Выбери запрос POST browse со статусом 200 и доменом music.youtube.com."));
-                            ui.label(crate::i18n::text("4. В Firefox нажми правой кнопкой по запросу → «Копировать» → «Копировать заголовки запроса». Можно также открыть «Заголовки запроса» и скопировать значение Cookie."));
+                            ui.label(crate::i18n::text("4. В Firefox нажми правой кнопкой по запросу → «Копировать» → «Копировать заголовки запроса». Можно также открыть «Заголовки запроса» и скопировать значение Cookie.").replace("Firefox", sign_in_browser()));
                             ui.label(crate::i18n::text("5. Вставь скопированное в поле ниже и нажми «Войти»."));
                             ui.label(RichText::new(crate::i18n::text("Cookie даёт доступ к сессии. Вставляй его только сюда.")).weak());
                             ui.add_space(4.0);
@@ -551,7 +567,7 @@ impl MetrolistApp {
                             }
                         });
                         if let Some(error) = &self.youtube_login_error {
-                            ui.label(RichText::new(crate::i18n::message(error)).color(Color32::from_rgb(248, 113, 113)));
+                            ui.label(RichText::new(crate::i18n::message(error).replace("Firefox", sign_in_browser())).color(Color32::from_rgb(248, 113, 113)));
                         }
                     });
                 ui.add_space(12.0);

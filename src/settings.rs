@@ -1,7 +1,6 @@
 use crate::models::AccountProfile;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -328,6 +327,8 @@ impl AppSettings {
 
             #[cfg(unix)]
             {
+                use std::fs::OpenOptions;
+                use std::io::Write;
                 use std::os::unix::fs::OpenOptionsExt;
                 let mut options = OpenOptions::new();
                 options.write(true).create(true).truncate(true).mode(0o600);

@@ -36,11 +36,10 @@
 
 **Cibitube** is an ultra-fast, lightweight native YouTube Music client written in pure **Rust + egui + MPV + yt-dlp**. It starts instantly and consumes ~30 MB of RAM compared to 500+ MB Electron-based alternatives.
 
-A separate **Android app** is in development with the **Cibitube AMOLED Emerald** theme, inspired by the design of [Metrolist](https://github.com/2096-764/metrolist).
 
 ### ✨ Key Features
 - ⚡ **Lightweight & Fast**: Rust 2021 + egui/eframe 0.30 desktop UI with direct MPV IPC control.
-- 🔄 **Cross-Device Sync (PC ↔ Android)**: Free, serverless playback synchronization via `cibitube_sync_state.json` stored in your personal Google Drive.
+- 🔄 **Desktop Playback Sync**: Free, serverless playback synchronization via `cibitube_sync_state.json` stored in your personal Google Drive.
 - 🖼️ **Smart Audio Downloader**: Downloads audio with options for standalone `.jpg` covers, metadata tagging, and synchronized `.lrc` karaoke lyrics from LRCLIB.
 - 🌐 **Bilingual Interface**: Seamless switching between English and Russian in Settings.
 - ⏱️ **Audio Controls**: Sleep Timer (15/30/45/60 min), variable Playback Speed & Pitch (0.5x–2.0x), and volume control.
@@ -60,6 +59,16 @@ A separate **Android app** is in development with the **Cibitube AMOLED Emerald*
 The screens use sample tracks and cover art.
 
 ---
+
+### Windows x64 preview
+
+[Update report (Russian)](CHANGELOG.md) · [Windows builds on GitHub Actions](https://github.com/Cibitka/Cibitube/actions/workflows/windows.yml)
+
+1. Sign in to GitHub and open a successful **Windows GUI** run. Download `cibitube-windows-x86_64` under **Artifacts** and extract the ZIP.
+2. Install `mpv.exe` for playback. For online playback and downloads install `yt-dlp.exe`, Node.js, `ffmpeg.exe` and `ffprobe.exe`. Add their directories to `PATH`. These tools are separate from the ZIP.
+3. Double-click `cibitube.exe`. Use the lyrics button in the expanded player to see lyrics.
+
+This build is **GUI only**. It has no console window or command-line modes, including `--lyrics`, `--text`, `--animation`, color flags, `--help` and `--version`. The terminal examples below apply to Linux only.
 
 ### 📦 System Requirements & Dependencies
 
@@ -145,14 +154,31 @@ For large, centered block lettering with animated transitions:
 
 ```sh
 cibitube --lyrics --animation
+cibitube --lyrics --animation ascii
 ```
 
+- `--animation ascii` draws large letters using a richer character palette (`@`, `#`, `%`, `*`, `+`, `/`, `\`, `|` and more), selected by ink density and stroke direction. Without a mode, solid blocks remain the default.
+- `cibitube --help` lists commands, modes, colors, and keyboard controls.
+- `--color cyan` sets the lyrics and progress bar color. Choose `mint`, `green`, `cyan`, `blue`, `purple`, `pink`, `red`, `orange`, `yellow`, `white`, or a custom color: `--color "#ff8800"`. Use `--no-color` to disable colors.
+- A progress bar below the track time follows playback, pause, and seeking. Example: `cibitube --lyrics --animation ascii --color cyan`.
 - `cibitube --text` is an alias for `--lyrics`; it also accepts `--animation`.
 - Both views follow the running player: track changes, pause, seeking, and global / per-track lyric offsets. They do not start a second audio player.
 - The animated view shows the current timed **line**. Long lines wrap and resize with the terminal. Cyrillic and Latin text are supported.
 - Lyrics without timestamps are marked **Unsynced** and use the regular text view; animation cannot create missing timing data.
+- **Ctrl+→ / Ctrl+←**: next / previous track; **Ctrl+Space**: play / pause, in both views. The terminal must pass these keys to the application.
+- The animated view also shows elapsed / total time. Block lettering wraps to fit the window; windows too small for animation show the regular lyric list.
 - **Ctrl+C** closes the terminal view and restores the cursor. Music keeps playing.
 - To save the current lyrics as plain text once: `cibitube --lyrics > lyrics.txt`. Redirected output has no animation or terminal control codes.
 - `cibitube --help` lists the commands; `cibitube --version` prints the build version.
 
 These commands currently work on **Linux** and connect to Cibitube in the same desktop session. Restart the player after installing a build with this feature. The commands are not included in the v0.2.10 release or the AUR recipe targeting that release.
+
+### System tray and sign-in recovery (Linux)
+
+On desktops with a system tray, closing the window hides Cibitube while playback
+continues. Click the icon to restore the window, or use its menu for playback
+controls and Quit. Without a tray, the window closes normally.
+
+Startup checks the saved account and automatically tries the Firefox session if
+the session is missing or needs refreshing. Network errors preserve the cached
+account name. If Firefox is signed out too, sign in to YouTube Music there first.

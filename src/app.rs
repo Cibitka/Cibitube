@@ -7,10 +7,101 @@ use crate::models::{AccountProfile, ActiveTab, Lyrics, PlaybackInfo, Playlist, T
 use crate::player::{AudioPlayer, PlaybackEvent};
 use crate::settings::AppSettings;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Rounding, Stroke, Vec2};
+#[cfg(target_os = "linux")]
+use raw_window_handle::HasWindowHandle;
 use std::sync::mpsc;
 use std::sync::Arc;
 
 const PLAYER_CLICK_HINT: &str = "player_click_hint";
+
+fn repaint_interval(
+    hidden: bool,
+    focused: bool,
+    playback: &PlaybackInfo,
+    fade_in: f64,
+    fade_out: f64,
+    speed: f64,
+) -> std::time::Duration {
+    use std::time::Duration;
+    let mut interval = Duration::from_millis(if hidden {
+        1000
+    } else if focused && playback.is_playing {
+        40
+    } else {
+        250
+    });
+    if playback.is_playing {
+        let until_fade_out = playback.duration_secs - fade_out - playback.position_secs;
+        if (fade_in > 0.0 && playback.position_secs < fade_in)
+            || (fade_out > 0.0 && playback.duration_secs > 0.0 && until_fade_out <= 0.0)
+        {
+            interval = interval.min(Duration::from_millis(40));
+        } else if fade_out > 0.0 && playback.duration_secs > 0.0 {
+            interval = interval.min(Duration::from_secs_f64(
+                (until_fade_out / speed.clamp(0.5, 2.0)).max(0.001),
+            ));
+        }
+    }
+    interval
+}
+
+#[cfg(test)]
+mod repaint_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn clipped_cover_rows_do_not_start_downloads() {
+        let ctx = egui::Context::default();
+        let _loader = crate::cover_loader::CoverLoader::install(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_clip_rect(Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)));
+                MetrolistApp::paint_square_cover(
+                    ui,
+                    egui::Image::new("https://test.invalid/offscreen"),
+                    40.0,
+                    Rounding::ZERO,
+                );
+            });
+        });
+        // The test has no Tokio runtime: starting a network task would panic.
+    }
+
+    #[test]
+    fn hidden_windows_poll_slowly_except_during_audio_fades() {
+        let mut info = PlaybackInfo {
+            is_playing: true,
+            position_secs: 30.0,
+            duration_secs: 100.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            repaint_interval(true, false, &info, 2.0, 2.0, 1.0),
+            Duration::from_secs(1)
+        );
+        info.position_secs = 0.5;
+        assert_eq!(
+            repaint_interval(true, false, &info, 2.0, 2.0, 1.0),
+            Duration::from_millis(40)
+        );
+        info.position_secs = 99.0;
+        assert_eq!(
+            repaint_interval(true, false, &info, 2.0, 2.0, 1.0),
+            Duration::from_millis(40)
+        );
+        info.position_secs = 97.5;
+        assert_eq!(
+            repaint_interval(true, false, &info, 2.0, 2.0, 2.0),
+            Duration::from_millis(250)
+        );
+        info.is_playing = false;
+        assert_eq!(
+            repaint_interval(true, false, &info, 2.0, 2.0, 1.0),
+            Duration::from_secs(1)
+        );
+    }
+}
 
 #[derive(Clone, Copy)]
 struct PlayerClickHint {
@@ -101,6 +192,7 @@ pub(crate) struct Recommendations {
     tracks: Vec<Track>,
     playlists: Vec<Playlist>,
     excluded_tracks: std::collections::HashSet<String>,
+    own_playlists: std::collections::HashSet<String>,
     library_error: Option<String>,
     feed_error: Option<String>,
 }
@@ -116,7 +208,21 @@ pub(crate) enum AppEvent {
         resume_after: Option<String>,
     },
     SearchResults(u64, Result<Vec<Track>, String>),
+    PlaybackFallback(
+        String,
+        Result<(tempfile::TempDir, std::path::PathBuf), String>,
+    ),
     RecommendationsLoaded(u64, Recommendations),
+    RecommendationLibraryLoaded(
+        u64,
+        Result<
+            (
+                std::collections::HashSet<String>,
+                std::collections::HashSet<String>,
+            ),
+            String,
+        >,
+    ),
     LikedMusicLoaded(Result<Vec<Track>, String>),
     PlaylistsLoaded(usize, u64, Result<Vec<Playlist>, String>),
     PlaylistTracksLoaded {
@@ -142,6 +248,12 @@ pub(crate) enum AppEvent {
 }
 
 pub struct MetrolistApp {
+    #[cfg(target_os = "linux")]
+    tray: crate::tray::Tray,
+    #[cfg(target_os = "linux")]
+    window_hiding_supported: bool,
+    window_hidden: bool,
+    cover_loader: Arc<crate::cover_loader::CoverLoader>,
     pub(crate) pet: crate::pet::Pet,
     pub(crate) wave_request: u64,
     pub(crate) wave_search_request: u64,
@@ -185,6 +297,7 @@ pub struct MetrolistApp {
     download_controls: std::collections::HashMap<String, DownloadControl>,
     download_log_open: bool,
     playback_retries: u8,
+    playback_temp: Option<tempfile::TempDir>,
     playback_needs_restart: bool,
     pending_resume: Option<(f64, bool)>,
     playback_loaded: bool,
@@ -231,9 +344,9 @@ pub struct MetrolistApp {
 }
 
 impl MetrolistApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        crate::cover_loader::CoverLoader::install(&cc.egui_ctx);
+        let cover_loader = crate::cover_loader::CoverLoader::install(&cc.egui_ctx);
 
         let (event_tx, event_rx) = mpsc::channel();
         let (downloader, download_events) = Downloader::new(cc.egui_ctx.clone());
@@ -242,8 +355,8 @@ impl MetrolistApp {
         let lyrics_client = Arc::new(LyricsClient::new());
         let settings = AppSettings::load();
         crate::i18n::set_language(&settings.ui_language);
-        let player = AudioPlayer::with_volume(settings.volume)
-            .unwrap_or_else(|_| AudioPlayer::new().expect("Failed to initialize MPV player"));
+        let player = AudioPlayer::with_volume(settings.volume)?;
+        player.set_repaint_context(&cc.egui_ctx);
         player.set_speed(settings.playback_speed, settings.preserve_pitch);
         let discord = DiscordRpc::new();
         let library = Library::load();
@@ -261,6 +374,14 @@ impl MetrolistApp {
 
         let welcome_step = (!settings.welcome_tour_seen).then_some(0);
         let mut app = Self {
+            #[cfg(target_os = "linux")]
+            tray: crate::tray::Tray::new(&cc.egui_ctx),
+            #[cfg(target_os = "linux")]
+            window_hiding_supported: crate::tray::supports_window_hiding(
+                cc.window_handle().ok().map(|handle| handle.as_raw()),
+            ),
+            window_hidden: false,
+            cover_loader,
             pet: Default::default(),
             wave_request: 0,
             wave_search_request: 0,
@@ -302,6 +423,7 @@ impl MetrolistApp {
             download_controls: Default::default(),
             download_log_open: false,
             playback_retries: 0,
+            playback_temp: None,
             playback_needs_restart: false,
             pending_resume: None,
             playback_loaded: false,
@@ -355,8 +477,14 @@ impl MetrolistApp {
             let _ = tx_up.send(AppEvent::UpdateCheckResult(res));
         });
 
-        if !app.settings.google_cookie.is_empty() {
+        // Prefer the active Cibifox sign-in even if a previous browser session
+        // is cached. connect_youtube keeps the saved account on failure.
+        if !app.settings.google_cookie.is_empty()
+            && crate::browser_auth::BrowserAuth::cibifox_profile().is_none()
+        {
             app.refresh_youtube_accounts();
+        } else {
+            app.connect_youtube(None, crate::browser_auth::BrowserAuth::firefox_sessions);
         }
 
         for track in app.library.pending_downloads.clone() {
@@ -372,7 +500,7 @@ impl MetrolistApp {
             }
         }
 
-        app
+        Ok(app)
     }
 
     pub(crate) fn apply_theme(&self, ctx: &egui::Context) {
@@ -448,7 +576,9 @@ impl MetrolistApp {
 
     fn find_local_track_file(&self, track: &Track) -> Option<std::path::PathBuf> {
         if let Some(path) = self.library.local_audio.get(&track.id) {
-            return path.is_file().then(|| path.clone());
+            if path.is_file() {
+                return Some(path.clone());
+            }
         }
         if track.id.starts_with("local:") {
             return None;
@@ -536,7 +666,7 @@ impl MetrolistApp {
                                     Some(png.into_inner())
                                 })
                                 .or_else(|| {
-                                    let output = std::process::Command::new("ffmpeg")
+                                    let output = crate::background_command("ffmpeg")
                                         .args([
                                             "-nostdin",
                                             "-v",
@@ -586,6 +716,9 @@ impl MetrolistApp {
     ) -> egui::Response {
         let size = Vec2::splat(side);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
         let mut cover = cover.rounding(rounding);
         if let Some(source) = cover
             .load_for_size(ui.ctx(), size)
@@ -855,6 +988,7 @@ impl MetrolistApp {
 
     pub(crate) fn play_track(&mut self, track: Track) {
         self.playback_retries = 0;
+        self.playback_temp = None;
         self.pending_resume = None;
         self.playback_needs_restart = false;
         self.playback_start_deadline = None;
@@ -886,7 +1020,12 @@ impl MetrolistApp {
 
     fn start_track_audio(&mut self, track: &Track) -> bool {
         self.playback_loaded = false;
-        let target = if let Some(path) = self.find_local_track_file(track) {
+        let local = if self.playback_retries > 0 && !track.id.starts_with("local:") {
+            None
+        } else {
+            self.find_local_track_file(track)
+        };
+        let target = if let Some(path) = local {
             path.to_string_lossy().into_owned()
         } else if track.id.starts_with("local:") {
             self.status_message = Some(
@@ -914,8 +1053,28 @@ impl MetrolistApp {
             self.playback_start_deadline = None;
             return;
         };
-        if self.playback_retries < 2 {
+        let missing_local =
+            track.id.starts_with("local:") && self.find_local_track_file(&track).is_none();
+        if !missing_local && self.playback_retries < 2 {
             self.playback_retries += 1;
+            if self.playback_retries == 2 && !track.id.starts_with("local:") {
+                self.playback_start_deadline = None;
+                self.status_message =
+                    Some(crate::i18n::text("Получаем аудио для повторного запуска…").into());
+                let tx = self.event_tx.clone();
+                let id = track.id.clone();
+                let fallback_track = track.clone();
+                let cookie = self.settings.google_cookie.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = playback_fallback_file(&fallback_track, &cookie);
+                    let _ = tx.send(AppEvent::PlaybackFallback(id, result));
+                });
+                return;
+            }
+
+            // A prefetched CDN URL can expire or return an HTML error page.
+            // Let mpv resolve the original watch URL again on retry.
+            self.player.discard_prepared_stream();
             self.status_message = Some(crate::localized_format!(
                 "Не удалось запустить «{}» ({error}). Повтор {}/2.",
                 "Could not play “{}” ({error}). Retry {}/2.",
@@ -934,6 +1093,11 @@ impl MetrolistApp {
         self.pending_resume = None;
         self.playback_loaded = false;
         self.player.stop();
+        let error = if missing_local {
+            crate::i18n::text("Локальный аудиофайл недоступен. Перепривяжите его в загрузках.")
+        } else {
+            error
+        };
         self.status_message = Some(crate::localized_format!(
             "Пропущен трек «{}»: {error}",
             "Skipped “{}”: {error}",
@@ -1090,13 +1254,14 @@ impl MetrolistApp {
                     Vec::new()
                 }
             };
-            let library = async {
+            let library_client = Arc::clone(&client);
+            let library = async move {
                 if cookie.is_empty() {
                     return Ok(Default::default());
                 }
                 tokio::time::timeout(
                     std::time::Duration::from_secs(55),
-                    Arc::clone(&client).recommendation_library(cookie, auth_user),
+                    library_client.recommendation_library(cookie, auth_user),
                 )
                 .await
                 .map_err(|_| {
@@ -1104,7 +1269,14 @@ impl MetrolistApp {
                         .to_owned()
                 })?
             };
-            let (home, radio, library) = tokio::join!(home, radio, library);
+            let library_tx = tx.clone();
+            let library_ctx = ctx.clone();
+            tokio::spawn(async move {
+                let result = library.await;
+                let _ = library_tx.send(AppEvent::RecommendationLibraryLoaded(request, result));
+                library_ctx.request_repaint();
+            });
+            let (home, radio) = tokio::join!(home, radio);
             let mut result = Recommendations::default();
             let mut seen = std::collections::HashSet::new();
             let (home_tracks, mut playlists) = match home {
@@ -1121,17 +1293,8 @@ impl MetrolistApp {
                     seed.as_deref() != Some(track.id.as_str()) && seen.insert(track.id.clone())
                 })
                 .collect();
-            match library {
-                Ok((own, excluded)) => {
-                    playlists.retain(|playlist| !own.contains(&playlist.id));
-                    playlists.truncate(12);
-                    result.playlists = playlists;
-                    result.excluded_tracks = excluded;
-                }
-                Err(error) => {
-                    result.library_error = Some(error);
-                }
-            }
+            playlists.truncate(12);
+            result.playlists = playlists;
             let _ = tx.send(AppEvent::RecommendationsLoaded(request, result));
             ctx.request_repaint();
         });
@@ -1633,6 +1796,8 @@ impl MetrolistApp {
                 .unwrap_or_default();
             match command {
                 Command::Raise => {
+                    self.window_hidden = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -1700,6 +1865,10 @@ impl MetrolistApp {
     }
 
     fn toggle_playback(&mut self) {
+        if self.current_track().is_none() {
+            self.play_next();
+            return;
+        }
         if self.playback_needs_restart {
             if self.pending_resume.is_some() {
                 if let Some(track) = self.current_track().cloned() {
@@ -1813,7 +1982,7 @@ impl MetrolistApp {
                 .request_repaint_after(std::time::Duration::from_millis(if focused {
                     16
                 } else {
-                    33
+                    100
                 }));
             shown = ui.ctx().data_mut(|data| {
                 let mut clock = data
@@ -2416,9 +2585,38 @@ impl MetrolistApp {
 
 impl eframe::App for MetrolistApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.cover_loader.trim(ctx);
         crate::i18n::set_language(&self.settings.ui_language);
         #[cfg(target_os = "linux")]
+        {
+            while let Some(command) = self.tray.command() {
+                match command {
+                    crate::tray::Command::Show => {
+                        self.window_hidden = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    crate::tray::Command::Toggle => self.toggle_playback(),
+                    crate::tray::Command::Next => self.play_next(),
+                    crate::tray::Command::Previous => self.play_prev(),
+                    crate::tray::Command::Quit => {
+                        self.tray.exiting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+            if ctx.input(|i| i.viewport().close_requested())
+                && self.tray.available()
+                && !self.tray.exiting
+            {
+                self.window_hidden = crate::tray::close_to_tray(ctx, self.window_hiding_supported);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
         self.handle_media_controls(ctx);
+        let hidden = self.window_hidden || ctx.input(|i| i.viewport().minimized == Some(true));
         self.player.set_audio_processing(
             self.settings.audio_normalization,
             self.settings.skip_silence,
@@ -2427,7 +2625,7 @@ impl eframe::App for MetrolistApp {
                 && self.active_tab == ActiveTab::NowPlaying
                 && !self.show_lyrics_in_player
                 && !self.settings.hide_player_thumbnail
-                && ctx.input(|i| i.viewport().minimized != Some(true)),
+                && !hidden,
         );
         if self.current_track().is_some()
             && !ctx.wants_keyboard_input()
@@ -2461,14 +2659,16 @@ impl eframe::App for MetrolistApp {
                 self.track_fade_gain(playback_info.position_secs, playback_info.duration_secs),
             );
         }
-        // Background results without a repaint callback still need a low-rate poll.
-        let is_inactive = ctx.input(|i| !i.focused || i.viewport().minimized == Some(true));
-        let animated = playback_info.is_playing && !is_inactive;
-        ctx.request_repaint_after(std::time::Duration::from_millis(if animated {
-            40
-        } else {
-            250
-        }));
+        // Keep polling results that do not notify egui yet. Audio fades need a
+        // shorter deadline even when the window is hidden.
+        ctx.request_repaint_after(repaint_interval(
+            hidden,
+            ctx.input(|i| i.focused),
+            &playback_info,
+            self.settings.fade_in_seconds,
+            self.settings.fade_out_seconds,
+            self.settings.playback_speed,
+        ));
 
         while let Ok(event) = self.download_events.try_recv() {
             match event {
@@ -2609,6 +2809,26 @@ impl eframe::App for MetrolistApp {
                     }
                 }
 
+                AppEvent::PlaybackFallback(id, result) => {
+                    if self.current_track().is_some_and(|track| track.id == id)
+                        && self.playback_retries == 2
+                    {
+                        match result {
+                            Ok((directory, path)) => {
+                                self.playback_temp = Some(directory);
+                                self.player.load_url(
+                                    &path.to_string_lossy(),
+                                    1.0,
+                                    self.pending_resume.is_some(),
+                                );
+                                self.playback_start_deadline = Some(
+                                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                                );
+                            }
+                            Err(error) => self.recover_playback(&error),
+                        }
+                    }
+                }
                 AppEvent::SearchResults(request, res) => {
                     if request != self.search_request {
                         continue;
@@ -2625,14 +2845,39 @@ impl eframe::App for MetrolistApp {
                         }
                         Err(err) => {
                             self.search_results.clear();
-                            self.status_message =
-                                Some(crate::localized_format!("Ошибка: {}", "Error: {}", err));
+                            // Search errors already include their context. Keep the whole
+                            // message translatable when the language changes.
+                            self.status_message = Some(err);
+                        }
+                    }
+                }
+                AppEvent::RecommendationLibraryLoaded(request, result) => {
+                    if request == self.recommendation_request {
+                        // Library verification may finish before the feed. Keep its result.
+                        let recommendations =
+                            self.recommendations.get_or_insert_with(Default::default);
+                        match result {
+                            Ok((own, excluded)) => {
+                                recommendations.playlists.retain(|p| !own.contains(&p.id));
+                                recommendations.own_playlists = own;
+                                recommendations.excluded_tracks = excluded;
+                            }
+                            Err(error) => recommendations.library_error = Some(error),
                         }
                     }
                 }
                 AppEvent::RecommendationsLoaded(request, result) => {
                     if request == self.recommendation_request {
                         self.is_loading_recommendations = false;
+                        let mut result = result;
+                        if let Some(previous) = self.recommendations.take() {
+                            result
+                                .playlists
+                                .retain(|p| !previous.own_playlists.contains(&p.id));
+                            result.own_playlists = previous.own_playlists;
+                            result.excluded_tracks = previous.excluded_tracks;
+                            result.library_error = previous.library_error;
+                        }
                         self.recommendations = Some(result);
                     }
                 }
@@ -2779,9 +3024,12 @@ impl eframe::App for MetrolistApp {
                     match result {
                         Ok(accounts) => self.apply_youtube_accounts(accounts),
                         Err(error) => {
-                            self.settings.available_accounts.clear();
-                            self.settings.account_name = None;
-                            self.settings.save();
+                            // Keep the last confirmed account during network failures.
+                            // Refresh the browser session asynchronously if it has changed.
+                            self.connect_youtube(
+                                None,
+                                crate::browser_auth::BrowserAuth::firefox_sessions,
+                            );
                             self.status_message = Some(crate::localized_format!(
                                 "Не удалось подтвердить аккаунт: {error}",
                                 "Could not verify the account: {error}"
@@ -2803,8 +3051,14 @@ impl eframe::App for MetrolistApp {
                             self.apply_youtube_accounts(accounts);
                         }
                         Err(error) => {
-                            self.status_message =
-                                Some(crate::i18n::text("Вход в YouTube Music не выполнен.").into());
+                            self.status_message = Some(if self.settings.google_cookie.is_empty() {
+                                crate::i18n::text("Вход в YouTube Music не выполнен.").into()
+                            } else {
+                                crate::i18n::text(
+                                    "Не удалось обновить вход. Сохранённый аккаунт оставлен.",
+                                )
+                                .into()
+                            });
                             self.youtube_login_error = Some(error);
                         }
                     }
@@ -2934,6 +3188,44 @@ impl eframe::App for MetrolistApp {
             }
         }
 
+        if let Ok(info) = self.player.info.try_lock() {
+            let track = self
+                .current_index
+                .and_then(|index| self.queue.get(index))
+                .filter(|_| {
+                    self.settings.discord_rpc_enabled
+                        && self.player.is_alive()
+                        && self.playback_loaded
+                });
+            self.discord.sync_activity(
+                track,
+                &info,
+                self.settings.discord_show_buttons,
+                self.settings.discord_activity_type,
+                self.settings.playback_speed,
+            );
+        }
+        #[cfg(target_os = "linux")]
+        self.media_controls.sync(
+            self.current_track(),
+            &playback_info,
+            self.playback_loaded,
+            (
+                self.next_track_index().is_some(),
+                self.current_index
+                    .is_some_and(|index| index > 0 || self.repeat_mode == 1),
+            ),
+            self.settings.playback_speed,
+            self.lyrics
+                .as_ref()
+                .map_or(0, |lyrics| self.lyric_total_offset(lyrics)),
+        );
+        // All background work above must run in the tray, but building the UI
+        // would also schedule invisible slider, lyrics and pet animations.
+        if hidden {
+            return;
+        }
+
         let accent = self.accent_color();
 
         // Reserve the bottom bar across the full window before allocating the sidebar.
@@ -2981,6 +3273,7 @@ impl eframe::App for MetrolistApp {
                                         self.settings.playback_speed,
                                         self.settings.preserve_pitch,
                                     );
+                                    new_player.set_repaint_context(ctx);
                                     self.player = new_player;
                                 }
                             }
@@ -3071,11 +3364,11 @@ impl eframe::App for MetrolistApp {
                                         })
                                         .response;
 
-                                    crate::pet::register_surface(
+                                    crate::pet::register_track_text(
                                         ui.ctx(),
                                         text_resp.id,
                                         text_resp.interact_rect,
-                                        false,
+                                        text_resp.interact_rect,
                                     );
                                     if text_resp.clicked() {
                                         open_now_playing = true;
@@ -3481,6 +3774,7 @@ impl eframe::App for MetrolistApp {
                                 }
                             });
                     }
+                    let sidebar_bottom = ui.available_rect_before_wrap().bottom();
                     egui::ScrollArea::vertical()
                         .id_salt("sidebar_scroll")
                         .show(ui, |ui| {
@@ -3654,6 +3948,9 @@ impl eframe::App for MetrolistApp {
                                 }
                             }
 
+                            let queue_height = (sidebar_bottom - ui.cursor().top() - 45.0).max(0.0);
+                            self.render_sidebar_queue(ui, queue_height);
+
                             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                                 ui.add_space(12.0);
                                 ui.label(RichText::new("Cibitube").size(10.0).weak());
@@ -3701,38 +3998,6 @@ impl eframe::App for MetrolistApp {
         if self.playlist_picker.is_none() && self.welcome_step.is_none() {
             self.render_pet(ctx, &playback_info);
         }
-        if let Ok(info) = self.player.info.try_lock() {
-            let track = self
-                .current_index
-                .and_then(|index| self.queue.get(index))
-                .filter(|_| {
-                    self.settings.discord_rpc_enabled
-                        && self.player.is_alive()
-                        && self.playback_loaded
-                });
-            self.discord.sync_activity(
-                track,
-                &info,
-                self.settings.discord_show_buttons,
-                self.settings.discord_activity_type,
-                self.settings.playback_speed,
-            );
-        }
-        #[cfg(target_os = "linux")]
-        self.media_controls.sync(
-            self.current_track(),
-            &playback_info,
-            self.playback_loaded,
-            (
-                self.next_track_index().is_some(),
-                self.current_index
-                    .is_some_and(|index| index > 0 || self.repeat_mode == 1),
-            ),
-            self.settings.playback_speed,
-            self.lyrics
-                .as_ref()
-                .map_or(0, |lyrics| self.lyric_total_offset(lyrics)),
-        );
         self.render_download_log(ctx);
         self.render_playlist_picker(ctx);
         self.render_welcome_tour(ctx);
@@ -3835,6 +4100,8 @@ impl MetrolistApp {
         // Search bar
         ui.horizontal(|ui| {
             let input = egui::TextEdit::singleline(&mut self.search_query)
+                .horizontal_align(egui::Align::Center)
+                .vertical_align(egui::Align::Center)
                 .hint_text(crate::i18n::text(
                     "Поиск песен, альбомов или исполнителей...",
                 ))
@@ -3883,7 +4150,8 @@ impl MetrolistApp {
                         "Не удалось сверить рекомендации с медиатекой: {error}",
                         "Could not check recommendations against your library: {error}"
                     ));
-                } else {
+                }
+                {
                     if !recommendations.playlists.is_empty() {
                         ui.heading(crate::i18n::text("Плейлисты других авторов"));
                         let mut open = None;
@@ -4916,6 +5184,110 @@ impl MetrolistApp {
         self.save_queue_state();
     }
 
+    fn render_sidebar_queue(&mut self, ui: &mut egui::Ui, height: f32) {
+        if self.queue.is_empty() {
+            return;
+        }
+        ui.add_space(10.0);
+        ui.separator();
+        let heading = format!("{} · {}", crate::i18n::text("Очередь"), self.queue.len());
+        if ui
+            .add(
+                egui::Label::new(RichText::new(heading).size(12.0).strong())
+                    .sense(egui::Sense::click()),
+            )
+            .clicked()
+        {
+            self.active_tab = ActiveTab::Queue;
+        }
+        if height < 70.0 {
+            return;
+        }
+        let mut selected = None;
+        let row_height = 46.0;
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar_queue")
+            .max_height((height - 32.0).max(0.0))
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true])
+            .show_rows(ui, row_height, self.queue.len(), |ui, range| {
+                for index in range {
+                    let track = &self.queue[index];
+                    let current = self.current_index == Some(index);
+                    let width = ui.available_width();
+                    let row = ui
+                        .push_id(("sidebar-track", index, &track.id), |ui| {
+                            let row = ui.allocate_ui_with_layout(
+                                Vec2::new(width, 42.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    if let Some(cover) = self.track_cover(ui.ctx(), track) {
+                                        Self::paint_square_cover(
+                                            ui,
+                                            cover,
+                                            34.0,
+                                            Rounding::same(6.0),
+                                        );
+                                    } else {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(34.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            6.0,
+                                            Color32::from_rgb(38, 43, 47),
+                                        );
+                                        Self::draw_vector_logo(
+                                            ui.painter(),
+                                            rect.shrink(7.0),
+                                            self.accent_color(),
+                                        );
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.set_width((width - 43.0).max(20.0));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&track.title).size(11.0).color(
+                                                    if current {
+                                                        self.accent_color()
+                                                    } else {
+                                                        Color32::WHITE
+                                                    },
+                                                ),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&track.artist).size(10.0).weak(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                },
+                            );
+                            ui.interact(
+                                row.response.rect,
+                                ui.id().with("select"),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_text(format!("{} — {}", track.title, track.artist))
+                        })
+                        .inner;
+                    if row.clicked() {
+                        selected = Some(index);
+                    }
+                }
+            });
+        if let Some(index) = selected {
+            self.current_index = Some(index);
+            self.play_track(self.queue[index].clone());
+            self.save_queue_state();
+        }
+    }
+
     fn render_queue_tab(&mut self, ui: &mut egui::Ui) {
         let accent = self.accent_color();
 
@@ -5003,17 +5375,6 @@ impl MetrolistApp {
                         ui.label(RichText::new(num_text).weak());
                         ui.add_space(6.0);
 
-                        ui.vertical(|ui| {
-                            let title_color = if is_current { accent } else { Color32::WHITE };
-                            ui.label(
-                                RichText::new(&track.title)
-                                    .size(13.0)
-                                    .strong()
-                                    .color(title_color),
-                            );
-                            ui.label(RichText::new(&track.artist).size(11.0).weak());
-                        });
-
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !is_current && ui.button("▶").clicked() {
                                 track_to_play = Some(idx);
@@ -5048,6 +5409,24 @@ impl MetrolistApp {
                                     entry_to_remove = Some(idx);
                                     ui.close_menu();
                                 }
+                            });
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                let color = if is_current { accent } else { Color32::WHITE };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&track.title)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(color),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&track.artist).size(11.0).weak(),
+                                    )
+                                    .truncate(),
+                                );
                             });
                         });
                     });
@@ -5218,6 +5597,32 @@ impl MetrolistApp {
         }
     }
 
+    fn play_downloads(&mut self, shuffle: bool) {
+        // The library keeps missing entries so they can be relinked or downloaded again.
+        let mut available: Vec<_> = self
+            .library
+            .downloaded_tracks
+            .iter()
+            .filter(|track| self.find_local_track_file(track).is_some())
+            .cloned()
+            .collect();
+        if available.is_empty() {
+            self.status_message = Some(
+                crate::i18n::text(
+                    "Нет доступных файлов. Скачайте треки заново или укажите новые пути.",
+                )
+                .into(),
+            );
+            return;
+        }
+        if shuffle {
+            Self::shuffle_slice(&mut available);
+        }
+        self.queue = available;
+        self.current_index = Some(0);
+        self.play_track(self.queue[0].clone());
+    }
+
     fn render_downloads_tab(&mut self, ui: &mut egui::Ui) {
         let accent = self.accent_color();
 
@@ -5234,42 +5639,27 @@ impl MetrolistApp {
                 self.library.downloaded_tracks.len()
             );
             ui.label(RichText::new(count_text).size(12.0).weak());
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(crate::i18n::text("Открыть папку")).clicked() {
-                    if let Err(error) = crate::local_media::open_folder(&self.settings.download_dir)
-                    {
-                        self.status_message = Some(error);
-                    }
-                }
-
-                if !self.library.downloaded_tracks.is_empty() {
-                    ui.add_space(8.0);
-                    if ui.button(crate::i18n::text("Перемешать")).clicked() {
-                        let mut shuffled = self.library.downloaded_tracks.clone();
-                        Self::shuffle_slice(&mut shuffled);
-                        self.queue = shuffled;
-                        if let Some(first) = self.queue.first().cloned() {
-                            self.play_track(first);
-                        }
-                    }
-
-                    ui.add_space(8.0);
-                    let play_all_btn =
-                        egui::Button::new(RichText::new(crate::i18n::text("Слушать всё")).strong())
-                            .fill(accent)
-                            .rounding(Rounding::same(6.0));
-                    if ui.add(play_all_btn).clicked() {
-                        self.queue = self.library.downloaded_tracks.clone();
-                        if let Some(first) = self.queue.first().cloned() {
-                            self.play_track(first);
-                        }
-                    }
-                }
-            });
         });
 
         ui.horizontal_wrapped(|ui| {
+            if !self.library.downloaded_tracks.is_empty() {
+                let play_all = egui::Button::new(
+                    RichText::new(crate::i18n::text("Слушать всё")).strong(),
+                )
+                .fill(accent)
+                .rounding(Rounding::same(6.0));
+                if ui.add(play_all).clicked() {
+                    self.play_downloads(false);
+                }
+                if ui.button(crate::i18n::text("Перемешать")).clicked() {
+                    self.play_downloads(true);
+                }
+            }
+            if ui.button(crate::i18n::text("Открыть папку")).clicked() {
+                if let Err(error) = crate::local_media::open_folder(&self.settings.download_dir) {
+                    self.status_message = Some(error);
+                }
+            }
             if ui.button(crate::i18n::text("Добавить свой трек")).clicked() {
                 let tx = self.event_tx.clone();
                 std::thread::spawn(move || {
@@ -5401,6 +5791,7 @@ impl MetrolistApp {
         }
 
         let mut track_to_play = None;
+        let mut track_to_download = None;
         let mut track_to_delete: Option<String> = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -5432,32 +5823,6 @@ impl MetrolistApp {
 
                         ui.add_space(10.0);
 
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(&track.title)
-                                    .size(14.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                            ui.add_space(2.0);
-                            if missing_file {
-                                ui.label(
-                                    RichText::new(crate::i18n::text("Файл не найден"))
-                                        .color(Color32::from_rgb(255, 135, 140)),
-                                );
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&track.artist).size(12.0).weak());
-                                if !track.duration_text.is_empty() {
-                                    ui.label(
-                                        RichText::new(format!("• {}", track.duration_text))
-                                            .size(11.0)
-                                            .weak(),
-                                    );
-                                }
-                            });
-                        });
-
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let del_btn = egui::Button::new(
                                 RichText::new(crate::i18n::text("Удалить"))
@@ -5475,13 +5840,20 @@ impl MetrolistApp {
 
                             ui.add_space(8.0);
 
-                            let play_btn = egui::Button::new(
-                                RichText::new(crate::i18n::text("Слушать")).strong(),
-                            )
-                            .fill(accent)
-                            .rounding(Rounding::same(6.0));
-                            if ui.add(play_btn).clicked() {
-                                track_to_play = Some(track.clone());
+                            if missing_file && !track.id.starts_with("local:") {
+                                if ui.button(crate::i18n::text("Скачать заново")).clicked()
+                                {
+                                    track_to_download = Some(track.clone());
+                                }
+                            } else if !missing_file {
+                                let play_btn = egui::Button::new(
+                                    RichText::new(crate::i18n::text("Слушать")).strong(),
+                                )
+                                .fill(accent)
+                                .rounding(Rounding::same(6.0));
+                                if ui.add(play_btn).clicked() {
+                                    track_to_play = Some(track.clone());
+                                }
                             }
 
                             ui.menu_button("⋯", |ui| {
@@ -5496,12 +5868,43 @@ impl MetrolistApp {
                                     ui.close_menu();
                                 }
                             });
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&track.title)
+                                            .size(14.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add_space(2.0);
+                                if missing_file {
+                                    ui.label(
+                                        RichText::new(crate::i18n::text("Файл не найден"))
+                                            .color(Color32::from_rgb(255, 135, 140)),
+                                    );
+                                }
+                                let details = if track.duration_text.is_empty() {
+                                    track.artist.clone()
+                                } else {
+                                    format!("{} • {}", track.artist, track.duration_text)
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(details).size(12.0).weak())
+                                        .truncate(),
+                                );
+                            });
                         });
                     });
                 });
                 ui.add_space(6.0);
             }
         });
+
+        if let Some(track) = track_to_download {
+            self.download_track(track);
+        }
 
         if let Some(del_id) = track_to_delete {
             self.library.downloaded_tracks.retain(|t| t.id != del_id);
@@ -5977,19 +6380,31 @@ impl MetrolistApp {
             });
         crate::pet::register_surface(
             ui.ctx(),
-            egui::Id::new("pet-now-playing-panel"),
+            egui::Id::new(crate::pet::PLAYER_PANEL),
             control_panel.response.rect,
             false,
         );
-        let art_size = art_size.min((ui.available_height() - 65.0).max(72.0));
+        let mut content_rect = ui.available_rect_before_wrap();
+        content_rect.max.y = content_rect
+            .max
+            .y
+            .min(control_panel.response.rect.top() - 8.0);
+        ui.set_clip_rect(ui.clip_rect().intersect(content_rect));
+        let art_size = art_size.min((content_rect.height() - 65.0).max(72.0));
 
         // Center the entire player column inside a vertical scroll area
         // so on smaller windows or splits nothing ever disappears!
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
+            .max_height(content_rect.height().max(1.0))
             .show(ui, |ui| {
                 let actual_w = ui.available_width();
-                let column_width = art_size.max(230.0).min(actual_w);
+                let preferred = if showing_lyrics {
+                    (actual_w * 0.75).clamp(280.0, 500.0)
+                } else {
+                    art_size.max(230.0)
+                };
+                let column_width = self.settings.pet.player_column_width(actual_w, preferred);
                 let center_offset = ((actual_w - column_width) / 2.0).max(0.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -6001,15 +6416,16 @@ impl MetrolistApp {
                         // Keep sibling widget IDs stable when the content switches.
                         ui.push_id("now-playing-content", |ui| {
                         if showing_lyrics {
-                            let lyrics_box_h = (art_size - 16.0).max(150.0);
+                            let lyrics_box_h = (content_rect.height() - 115.0).clamp(160.0, 500.0);
                             let frame = egui::Frame::none()
                                 .fill(Color32::from_rgb(20, 20, 26))
                                 .rounding(art_rounding)
                                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 45, 55)))
                                 .inner_margin(12.0);
                             let lyrics_panel = frame.show(ui, |ui| {
-                                ui.set_width(art_size - 24.0);
+                                ui.set_width(column_width - 24.0);
                                 ui.set_height(lyrics_box_h);
+                                let header_top = ui.cursor().top();
 
                                     // Line 1: Header title + buttons on right
                                     ui.horizontal(|ui| {
@@ -6056,7 +6472,7 @@ impl MetrolistApp {
                                     ui.separator();
                                     ui.add_space(4.0);
 
-                                    let scroll_max_h = (lyrics_box_h - 96.0).max(60.0);
+                                    let scroll_max_h = (lyrics_box_h - (ui.cursor().top() - header_top)).max(24.0);
 
                                     if let Some(lyrics) = &self.lyrics {
                                         if !lyrics.is_synced {
@@ -6067,6 +6483,7 @@ impl MetrolistApp {
                                             );
                                             ui.add_space(4.0);
                                             egui::ScrollArea::vertical()
+                                                .min_scrolled_height(0.0)
                                                 .max_height(scroll_max_h)
                                                 .show(ui, |ui| {
                                                     ui.label(
@@ -6086,6 +6503,7 @@ impl MetrolistApp {
                                             let track_id = self.current_track().map(|track| track.id.as_str());
 
                                             egui::ScrollArea::vertical()
+                                                .min_scrolled_height(0.0)
                                                 .max_height(scroll_max_h)
                                                 .show(ui, |ui| {
                                                     for (idx, line) in lyrics.lines.iter().enumerate() {
@@ -6110,7 +6528,7 @@ impl MetrolistApp {
                                                                 RichText::new(&line.text)
                                                                     .size(13.0)
                                                                     .color(text_color),
-                                                            );
+                                                            ).wrap();
                                                             let resp = if self.settings.lyrics_position == 0 {
                                                                 ui.vertical_centered(|ui| ui.add(label_widget.sense(egui::Sense::click())))
                                                                     .inner
@@ -6189,6 +6607,7 @@ impl MetrolistApp {
                                     if let Some(track) = &current_track {
                                         let is_liked = self.library.is_liked(&track.id);
                                         let heart = Self::heart_button(ui, &track.id, is_liked);
+                                        let action_edge = heart.interact_rect;
                                         if Self::player_button_hint(heart, Self::heart_hint(is_liked), false).clicked() {
                                             self.library.toggle_like(track.clone());
                                         }
@@ -6219,9 +6638,10 @@ impl MetrolistApp {
                                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                                             let title = ui.add(egui::Label::new(RichText::new(&track.title)
                                                 .size((18.0 * scale).clamp(14.0, 20.0)).strong()).truncate());
-                                            crate::pet::register_surface(ui.ctx(), title.id, title.interact_rect, false);
-                                            ui.add(egui::Label::new(RichText::new(&track.artist)
+                                            let artist = ui.add(egui::Label::new(RichText::new(&track.artist)
                                                 .size((13.0 * scale).clamp(10.0, 14.0)).weak()).truncate());
+                                            let text = title.interact_rect.union(artist.interact_rect);
+                                            crate::pet::register_track_text(ui.ctx(), title.id, text, text.union(action_edge));
                                         });
                                     } else {
                                         ui.label(RichText::new(crate::i18n::text("Ничего не играет")).size(14.0).weak());
@@ -6238,4 +6658,131 @@ impl MetrolistApp {
             self.pet.keep_on_replaced_panel(ui.ctx(), content_platform);
         }
     }
+}
+
+fn playback_fallback_file(
+    track: &Track,
+    cookie: &str,
+) -> Result<(tempfile::TempDir, std::path::PathBuf), String> {
+    let id = &track.id;
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return Err("Invalid video ID".into());
+    }
+    let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let executable = dirs::home_dir()
+        .map(|home| home.join(".local/bin/yt-dlp"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| "yt-dlp".into());
+    let try_fetch =
+        |video_id: &str, use_cookie: bool| -> Result<(std::process::ExitStatus, String), String> {
+            let cookie_file = if use_cookie {
+                Some(crate::downloader::youtube_cookie_file(cookie).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let mut command = crate::background_command(&executable);
+            command.args([
+                "--no-playlist",
+                "--no-warnings",
+                "--no-progress",
+                "--socket-timeout",
+                "10",
+                "--retries",
+                "1",
+                "--extractor-retries",
+                "1",
+                "--js-runtimes",
+                "node",
+                "-f",
+                "bestaudio/best",
+            ]);
+            if let Some(file) = &cookie_file {
+                command.arg("--cookies").arg(file.path());
+            }
+            // Options must precede the URL and its `--` separator.
+            command
+                .arg("-o")
+                .arg(directory.path().join("audio.%(ext)s"))
+                .arg("--")
+                .arg(format!("https://www.youtube.com/watch?v={video_id}"));
+            crate::downloader::run_bounded(
+                &mut command,
+                &Default::default(),
+                std::time::Duration::from_secs(90),
+                &|_, _, _| {},
+            )
+        };
+
+    let mut active_id = id.clone();
+    let (mut status, mut errors) = try_fetch(&active_id, false)?;
+    if !status.success() && crate::downloader::is_video_unavailable(&errors) {
+        // Dead Topic/Art Track ID: search for a playable mirror instead of failing immediately.
+        for mirror_id in crate::downloader::search_mirror_ids(track, &Default::default()) {
+            let (m_status, m_errors) = try_fetch(&mirror_id, false)?;
+            active_id = mirror_id;
+            status = m_status;
+            errors = m_errors;
+            if status.success() || crate::downloader::is_bot_check(&errors) {
+                break;
+            }
+        }
+    }
+    if !status.success() && !cookie.is_empty() && !crate::downloader::is_video_unavailable(&errors)
+    {
+        (status, errors) = try_fetch(&active_id, true)?;
+    }
+    if !status.success() {
+        let lower = errors.to_lowercase();
+        let reason = if lower.contains("sign in")
+            || lower.contains("sign-in")
+            || lower.contains("bot")
+            || lower.contains("cookies")
+        {
+            crate::i18n::text("YouTube требует входа. Обновите аккаунт в настройках Cibitube.")
+        } else if lower.contains("unavailable")
+            || lower.contains("private")
+            || lower.contains("members-only")
+        {
+            crate::i18n::text("Видео недоступно для этого аккаунта или региона.")
+        } else if lower.contains("javascript")
+            || lower.contains("js runtime")
+            || lower.contains("challenge")
+        {
+            crate::i18n::text(
+                "yt-dlp не смог проверить YouTube. Проверьте Node.js и обновите yt-dlp.",
+            )
+        } else if lower.contains("connection")
+            || lower.contains("timed out")
+            || lower.contains("network")
+        {
+            crate::i18n::text("Нет соединения с YouTube. Проверьте сеть.")
+        } else {
+            crate::i18n::text(
+                "yt-dlp не смог получить аудио. Проверьте версию yt-dlp и доступность видео.",
+            )
+        };
+        return Err(reason.into());
+    }
+    let path = std::fs::read_dir(directory.path())
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext,
+                            "m4a" | "webm" | "opus" | "mp3" | "mp4" | "ogg" | "flac"
+                        )
+                    })
+        })
+        .ok_or("yt-dlp did not produce an audio file")?;
+    Ok((directory, path))
 }

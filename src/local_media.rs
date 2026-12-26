@@ -20,7 +20,7 @@ pub(crate) fn pick_file(title: &str, filter: &str) -> Result<Option<PathBuf>, St
 
 #[cfg(target_os = "windows")]
 fn file_dialog(title: &str, filter: &str) -> std::process::Command {
-    let mut command = std::process::Command::new("powershell.exe");
+    let mut command = crate::background_command("powershell.exe");
     let filter = filter.split_once('|').map_or(
         crate::i18n::text("Все файлы|*.*").to_owned(),
         |(title, patterns)| {
@@ -53,7 +53,7 @@ fn file_dialog(title: &str, filter: &str) -> std::process::Command {
 
 #[cfg(target_os = "macos")]
 fn file_dialog(title: &str, _filter: &str) -> std::process::Command {
-    let mut command = std::process::Command::new("osascript");
+    let mut command = crate::background_command("osascript");
     command.args([
         "-e",
         r#"
@@ -74,7 +74,7 @@ fn file_dialog(title: &str, _filter: &str) -> std::process::Command {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn file_dialog(title: &str, filter: &str) -> std::process::Command {
-    let mut command = std::process::Command::new("zenity");
+    let mut command = crate::background_command("zenity");
     command.args([
         "--file-selection",
         "--title",
@@ -111,7 +111,7 @@ pub(crate) fn validate_audio(path: &Path) -> Result<PathBuf, String> {
     let input = path.to_str().ok_or(crate::i18n::text(
         "Путь к файлу содержит неподдерживаемые символы.",
     ))?;
-    let output = std::process::Command::new("ffprobe")
+    let output = crate::background_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -144,7 +144,7 @@ pub(crate) fn open_folder(path: &str) -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(application)
+    crate::background_command(application)
         .arg(path)
         .spawn()
         .map(|_| ())

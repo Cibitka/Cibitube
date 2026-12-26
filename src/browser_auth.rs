@@ -4,7 +4,6 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub struct BrowserAuth;
 
@@ -34,8 +33,21 @@ impl FirefoxReadError {
 }
 
 impl BrowserAuth {
-    /// Attempts to extract YouTube cookies automatically from the user's Firefox profile.
+    pub fn cibifox_profile() -> Option<PathBuf> {
+        Self::cibifox_in(&dirs::home_dir()?)
+    }
+
+    fn cibifox_in(home: &Path) -> Option<PathBuf> {
+        let profile = home.join(".local/share/litefox/profile");
+        profile.join("cookies.sqlite").is_file().then_some(profile)
+    }
+
+    /// Use the dedicated Cibifox profile exclusively when present. Its parent
+    /// directory also contains backups which must never be treated as profiles.
     pub fn firefox_sessions() -> Result<Vec<String>, String> {
+        if let Some(profile) = Self::cibifox_profile() {
+            return Self::sessions_from_profiles(vec![profile.join("cookies.sqlite")]);
+        }
         let mut search_dirs = Vec::new();
         if let Some(home) = dirs::home_dir() {
             search_dirs.push(home.join(".config/mozilla/firefox"));
@@ -65,6 +77,10 @@ impl BrowserAuth {
                     .max(path.metadata().and_then(|file| file.modified()).ok()),
             )
         });
+        Self::sessions_from_profiles(profiles)
+    }
+
+    fn sessions_from_profiles(profiles: Vec<PathBuf>) -> Result<Vec<String>, String> {
         if profiles.is_empty() {
             return Err(
                 crate::i18n::text("Профиль Firefox с файлом cookies.sqlite не найден.").into(),
@@ -159,9 +175,13 @@ impl BrowserAuth {
             if before.0.is_none() {
                 return Err(FirefoxReadError::Unreadable);
             }
-            let mut temp = tempfile::Builder::new();
+            let temp = tempfile::Builder::new();
             #[cfg(unix)]
-            temp.permissions(fs::Permissions::from_mode(0o700));
+            let temp = {
+                let mut builder = temp;
+                builder.permissions(fs::Permissions::from_mode(0o700));
+                builder
+            };
             let temp = temp.tempdir().map_err(|_| FirefoxReadError::Unreadable)?;
             let copy = temp.path().join("cookies.sqlite");
             let copied = (|| {
@@ -192,7 +212,7 @@ impl BrowserAuth {
                 (SELECT CASE WHEN user_version >= 16 THEN 1000 ELSE 1 END FROM pragma_user_version)
             AND path = '/'
             ORDER BY (ltrim(host, '.') = 'music.youtube.com') DESC, lastAccessed DESC;";
-        let output = Command::new("sqlite3")
+        let output = crate::background_command("sqlite3")
             .args([
                 "-readonly",
                 "-batch",
@@ -265,6 +285,20 @@ mod tests {
     use std::process::Stdio;
 
     #[test]
+    fn cibifox_uses_only_the_live_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().join(".local/share/litefox");
+        let backup = base.join("profile-backup");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("cookies.sqlite"), []).unwrap();
+        assert_eq!(BrowserAuth::cibifox_in(home.path()), None);
+        let live = base.join("profile");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("cookies.sqlite"), []).unwrap();
+        assert_eq!(BrowserAuth::cibifox_in(home.path()), Some(live));
+    }
+
+    #[test]
     fn manual_login_accepts_a_cookie_or_firefox_request_headers() {
         let cookie = "__Secure-3PAPISID=example; SID=fixture";
         assert_eq!(
@@ -296,7 +330,11 @@ mod tests {
 
     #[test]
     fn reads_firefox_expiry_in_seconds_and_milliseconds() {
-        if Command::new("sqlite3").arg("--version").output().is_err() {
+        if crate::background_command("sqlite3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -310,7 +348,7 @@ mod tests {
                     ('', 'SAPISID', 'fresh', '.youtube.com', '/', (unixepoch()+3600)*{units}, 1),
                     ('', 'SAPISID', 'foreign', 'notyoutube.com', '/', (unixepoch()+3600)*{units}, 3),
                     ('^userContextId=2', '__Secure-3PAPISID', 'other', '.youtube.com', '/', (unixepoch()+3600)*{units}, 1);");
-            assert!(Command::new("sqlite3")
+            assert!(crate::background_command("sqlite3")
                 .arg(&database)
                 .arg(setup)
                 .status()
@@ -326,7 +364,11 @@ mod tests {
 
     #[test]
     fn reads_committed_wal_rows_while_firefox_holds_an_exclusive_lock() {
-        if Command::new("sqlite3").arg("--version").output().is_err() {
+        if crate::background_command("sqlite3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -339,7 +381,7 @@ mod tests {
                 ('', 'SAPISID', 'wal', '.youtube.com', '/',
                 (unixepoch()+3600)*1000, 1);
             SELECT 'READY';";
-        let mut writer = Command::new("sqlite3")
+        let mut writer = crate::background_command("sqlite3")
             .args(["-batch", "-bail"])
             .arg(&path)
             .stdin(Stdio::piped())

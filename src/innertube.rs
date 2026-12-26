@@ -267,7 +267,7 @@ impl InnertubeClient {
         let res = req
             .send()
             .await
-            .map_err(|e| crate::localized_format!("Сетевая ошибка: {}", "Network error: {}", e))?
+            .map_err(|_| crate::i18n::text("Нет соединения с YouTube. Проверьте сеть."))?
             .error_for_status()
             .map_err(|e| {
                 crate::localized_format!(

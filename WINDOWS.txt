@@ -1,0 +1,13 @@
+Cibitube | Windows x64
+
+1. Установите mpv.exe и добавьте его папку в PATH.
+2. Для онлайн-треков и загрузок добавьте в PATH также yt-dlp.exe,
+   ffmpeg.exe, ffprobe.exe и Node.js. Они не входят в этот архив.
+3. Откройте cibitube.exe двойным щелчком.
+   Текст песни доступен в развёрнутом плеере. Команд для терминала нет.
+
+1. Install mpv.exe and add its folder to PATH.
+2. For online playback and downloads, add yt-dlp.exe, ffmpeg.exe,
+   ffprobe.exe and Node.js to PATH as well. These tools are not bundled.
+3. Double-click cibitube.exe. Lyrics are available in the expanded player.
+   This Windows preview has no command-line interface.

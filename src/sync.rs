@@ -295,10 +295,10 @@ impl SyncManager {
         if oauth_bearer_token.trim().is_empty() {
             return Ok(());
         }
-        let client = reqwest::Client::new();
+        let client = crate::http::client().map_err(|error| error.to_string())?;
         let body = serde_json::to_string(state).map_err(|e| e.to_string())?;
 
-        let existing_id = Self::find_drive_file_id(&client, oauth_bearer_token).await;
+        let existing_id = Self::find_drive_file_id(client, oauth_bearer_token).await;
 
         let res = if let Some(file_id) = existing_id {
             // PATCH существующего файла
@@ -352,8 +352,8 @@ impl SyncManager {
         if oauth_bearer_token.trim().is_empty() {
             return Ok(None);
         }
-        let client = reqwest::Client::new();
-        let file_id = match Self::find_drive_file_id(&client, oauth_bearer_token).await {
+        let client = crate::http::client().map_err(|error| error.to_string())?;
+        let file_id = match Self::find_drive_file_id(client, oauth_bearer_token).await {
             Some(id) => id,
             None => return Ok(None),
         };
