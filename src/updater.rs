@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 pub struct ReleaseAsset {
     pub name: String,
     pub browser_download_url: String,
+    pub digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,6 +42,25 @@ pub struct UpdatePatch {
 }
 
 pub struct Updater;
+
+impl GitHubRelease {
+    fn asset_sha256(&self, name: &str) -> Result<String, String> {
+        let asset = self.assets.iter().find(|a| a.name == name);
+        if let Some(digest) = asset.and_then(|a| a.digest.as_deref()) {
+            if let Some(hash) = digest.strip_prefix("sha256:") {
+                if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Ok(hash.to_ascii_lowercase());
+                }
+            }
+            return Err(crate::localized_format!(
+                "Некорректная контрольная сумма файла {name} на GitHub.",
+                "Invalid GitHub checksum for {name}."
+            ));
+        }
+        // Older releases may predate GitHub's asset digest field.
+        Updater::extract_sha256_from_release_body(self.body.as_deref().unwrap_or_default(), name)
+    }
+}
 
 impl Updater {
     pub const REPO: &'static str = "Cibitka/Cibitube";
@@ -138,11 +158,7 @@ impl Updater {
             .find(|a| a.name.ends_with(".apk"))
             .map(|a| a.browser_download_url.clone());
 
-        let expected_sha256 = if let Some(ref notes) = release.body {
-            Self::extract_sha256_from_release_body(notes, "cibitube").ok()
-        } else {
-            None
-        };
+        let expected_sha256 = release.asset_sha256("cibitube").ok();
 
         let prefix = format!("cibitube-linux-from-v{}-", Self::CURRENT_VERSION);
         let patch = release.assets.iter().find_map(|asset| {
@@ -152,11 +168,7 @@ impl Updater {
             }
             Some(UpdatePatch {
                 url: asset.browser_download_url.clone(),
-                sha256: Self::extract_sha256_from_release_body(
-                    release.body.as_deref()?,
-                    &asset.name,
-                )
-                .ok()?,
+                sha256: release.asset_sha256(&asset.name).ok()?,
                 base_sha256: hash.to_owned(),
             })
         });
@@ -266,7 +278,7 @@ impl Updater {
         Ok(PathBuf::from(s.trim_end_matches(" (deleted)")))
     }
 
-    /// Скачивает новый бинарник, проверяет SHA-256 по описанию релиза и ELF-заголовок,
+    /// Скачивает новый бинарник, проверяет SHA-256 по данным GitHub и ELF-заголовок,
     /// заменяет текущий файл (с резервной копией `.bak`). Только Linux.
     pub async fn apply_update(
         download_url: Option<String>,
@@ -321,8 +333,7 @@ impl Updater {
                         "Could not read the release data: {e}"
                     )
                 })?;
-                let body = rel.body.unwrap_or_default();
-                Self::extract_sha256_from_release_body(&body, asset_name)?
+                rel.asset_sha256(asset_name)?
             }
         };
 
@@ -552,6 +563,27 @@ mod tests {
         assert!(!Updater::is_newer("0.2.9", "0.2.9"));
         assert!(!Updater::is_newer("0.2.8", "0.2.9"));
         assert!(Updater::is_newer("0.2.10-beta", "0.2.9"));
+    }
+
+    #[test]
+    fn asset_digest_precedes_legacy_notes_and_rejects_bad_metadata() {
+        let hash = "ab".repeat(32);
+        let mut release: GitHubRelease = serde_json::from_value(serde_json::json!({
+            "tag_name": "v1", "assets": [
+                {"name":"patch.zst","browser_download_url":"patch","digest":format!("sha256:{hash}")},
+                {"name":"cibitube","browser_download_url":"app","digest":format!("sha256:{hash}")}
+            ]
+        })).unwrap();
+        assert_eq!(release.asset_sha256("cibitube").unwrap(), hash);
+        assert_eq!(release.asset_sha256("patch.zst").unwrap(), hash);
+        assert!(release.asset_sha256("other").is_err());
+        let legacy = "01".repeat(32);
+        release.body = Some(format!("{legacy}  cibitube"));
+        assert_eq!(release.asset_sha256("cibitube").unwrap(), hash);
+        release.assets[1].digest = Some("sha256:bad".into());
+        assert!(release.asset_sha256("cibitube").is_err());
+        release.assets[1].digest = None;
+        assert_eq!(release.asset_sha256("cibitube").unwrap(), legacy);
     }
 
     #[test]

@@ -163,20 +163,11 @@ jobs:
           fi
           bash scripts/update_patch.sh release-assets/cibitube release-assets
 
-      - name: Generate SHA-256 checksums section for Release Notes
+      - name: Prepare release notes
         shell: bash
         run: |
-          cd release-assets
-          files=(cibitube cibitube-linux-x86_64.tar.gz)
-          shopt -s nullglob
-          files+=(cibitube-linux-from-v*.zst)
-          for optional in cibitube-windows-x86_64.zip cibitube-macos-arm64.tar.gz cibitube-android.apk; do
-            if [ -f "$optional" ]; then files+=("$optional"); fi
-          done
-          CHECKSUMS=$(sha256sum "${files[@]}" | sort)
-          printf 'При переходе с v0.2.9 установите эту версию вручную.\n' > ../release-notes.md
-          printf "\n### Контрольные суммы SHA-256\n\`\`\`\n%s\n\`\`\`\n" "$CHECKSUMS" >> ../release-notes.md
-          cat ../release-notes.md
+          printf 'При переходе с v0.2.10 и более ранних версий установите обновление вручную.\n' > release-notes.md
+          cat release-notes.md
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
