@@ -116,6 +116,7 @@ impl MetrolistApp {
             }
         });
         self.set_current_lyrics(None, None);
+        self.lyrics_loading = true;
     }
 
     pub(crate) fn trigger_lyrics_search(&mut self, bypass_cache: bool) {

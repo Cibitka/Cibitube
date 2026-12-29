@@ -1,0 +1,41 @@
+Cibitube | Windows x64
+
+При установке через Cibitube-Setup-x64.exe выберите ярлыки в мастере.
+Для удаления откройте «Установленные приложения» в параметрах Windows.
+
+Для переносной версии распакуйте весь ZIP в новую папку. Сохраните папки tools и licenses.
+Запустите cibitube.exe из корня распакованной папки.
+Программы из tools запускает сам плеер. Менять PATH не нужно.
+Если при запуске появилась ошибка, сохраните её текст и версию Windows.
+При предупреждении о конкретной угрозе остановитесь и проверьте источник файла.
+Проверьте издателя во вкладке «Цифровые подписи» в свойствах EXE.
+Тестовые сборки могут быть без подписи. Не отключайте защиту Windows.
+
+In Cibitube-Setup-x64.exe, choose the shortcuts you want.
+To uninstall, open Installed apps in Windows Settings.
+
+For the portable version, extract the complete ZIP into a new directory. Keep tools and licenses.
+Double-click cibitube.exe at the top level. The player runs its own tools.
+No PATH changes are required.
+For startup errors, note the message and Windows version. If a specific
+threat is reported, stop and check the source. Check the publisher under Properties → Digital Signatures
+for each EXE. Test builds may be unsigned. Keep Windows security protections enabled.
+
+Текст песни / Terminal lyrics
+Включите трек и откройте cibitube-lyrics.cmd в папке приложения.
+Play a track and run cibitube-lyrics.cmd in the application folder.
+Windows Terminal / PowerShell
+  .\cibitube-lyrics.cmd
+  .\cibitube-lyrics.cmd --animation ascii --color cyan
+Ctrl+Left / Ctrl+Right   Ctrl+Space   Ctrl+C
+
+Google OAuth
+Настройки → Аккаунты → Войти через Google. Выберите аккаунт в браузере
+по умолчанию и разрешите чтение плейлистов. В режиме тестирования доступ
+есть только у тестировщиков. Свой OAuth-клиент можно выбрать в разделе
+«Дополнительно». Для редактирования плейлистов используйте запасной вход.
+
+Settings → Accounts → Sign in with Google. Select your account in the default
+browser and approve read access to YouTube playlists. While in testing, only
+registered testers can sign in. A custom OAuth client is optional under
+Advanced. Use fallback sign-in to edit playlists.

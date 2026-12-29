@@ -1,6 +1,7 @@
 use crate::app::{AppEvent, MetrolistApp};
 use crate::models::Track;
-use eframe::egui::{self, Color32, RichText};
+use crate::{i18n::text, theme::space, ui};
+use eframe::egui::{self, RichText};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,8 +41,10 @@ impl MetrolistApp {
         };
         let client = Arc::clone(&self.innertube);
         let country = self.settings.content_country.clone();
-        let cookie = self.settings.google_cookie.clone();
+        let cookie = self.settings.youtube_cookie().to_owned();
         let auth = self.settings.auth_user_index;
+        let originals = self.settings.prefer_originals;
+        let oauth = self.oauth.clone();
         let liked = self.library.liked_tracks.clone();
         let history = self.library.history.clone();
         let tx = self.event_tx.clone();
@@ -49,11 +52,19 @@ impl MetrolistApp {
             let work = async {
                 let mut seeds = match mode {
                     1 if playlist == "__liked" => liked,
-                    1 => {
-                        client
-                            .fetch_playlist_tracks(&playlist, &cookie, auth)
-                            .await?
-                    }
+                    1 => match oauth {
+                        Some(session) => {
+                            client
+                                .for_music_account(session)
+                                .fetch_playlist_tracks(&playlist, "", 0)
+                                .await?
+                        }
+                        None => {
+                            client
+                                .fetch_playlist_tracks(&playlist, &cookie, auth)
+                                .await?
+                        }
+                    },
                     2 if resume => current.into_iter().collect(),
                     2 => track.into_iter().collect(),
                     _ if keyword == "Для меня" || keyword == "For me" => {
@@ -78,7 +89,9 @@ impl MetrolistApp {
                             }
                             other => other,
                         };
-                        client.search(query, &country, &cookie, auth).await?
+                        client
+                            .search(query, &country, &cookie, auth, originals)
+                            .await?
                     }
                 };
                 if seeds.is_empty() {
@@ -137,13 +150,14 @@ impl MetrolistApp {
         self.wave_search_message.clear();
         let client = Arc::clone(&self.innertube);
         let country = self.settings.content_country.clone();
-        let cookie = self.settings.google_cookie.clone();
+        let cookie = self.settings.youtube_cookie().to_owned();
         let auth = self.settings.auth_user_index;
+        let originals = self.settings.prefer_originals;
         let tx = self.event_tx.clone();
         tokio::spawn(async move {
             let result = tokio::time::timeout(
                 Duration::from_secs(25),
-                client.search(&query, &country, &cookie, auth),
+                client.search(&query, &country, &cookie, auth, originals),
             )
             .await
             .unwrap_or_else(|_| {
@@ -160,30 +174,23 @@ impl MetrolistApp {
         egui::ScrollArea::vertical()
             .id_salt("wave_page")
             .show(ui, |ui| {
-                egui::Frame::none()
-                    .fill(accent.gamma_multiply(0.18))
-                    .rounding(22.0)
-                    .inner_margin(16.0)
-                    .show(ui, |ui| {
-                        ui.heading(crate::i18n::text("Своя волна"));
-                        ui.label(crate::i18n::text("Музыка под твой настрой"));
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for (mode, label) in [
-                                crate::i18n::text("Настроение и слово"),
-                                crate::i18n::text("Мой плейлист"),
-                                crate::i18n::text("Один трек"),
-                            ]
-                            .iter()
-                            .enumerate()
-                            {
-                                changed |= ui
-                                    .selectable_value(&mut self.settings.wave_mode, mode, *label)
-                                    .changed();
-                            }
-                        });
-                    });
-                ui.add_space(14.0);
+                ui::title(ui, text("Своя волна"));
+                ui.add_space(space::SM);
+                ui.horizontal_wrapped(|ui| {
+                    for (mode, label) in [
+                        crate::i18n::text("Настроение и слово"),
+                        crate::i18n::text("Мой плейлист"),
+                        crate::i18n::text("Один трек"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        changed |= ui
+                            .selectable_value(&mut self.settings.wave_mode, mode, *label)
+                            .changed();
+                    }
+                });
+                ui.add_space(space::LG);
                 match self.settings.wave_mode {
                     1 => {
                         ui.label(crate::i18n::text(
@@ -191,6 +198,7 @@ impl MetrolistApp {
                         ));
                         egui::ComboBox::from_id_salt("wave_playlist")
                             .width(ui.available_width().min(320.0))
+                            .truncate()
                             .selected_text(if self.settings.wave_playlist == "__liked" {
                                 crate::i18n::text("Любимые треки").to_string()
                             } else {
@@ -281,7 +289,10 @@ impl MetrolistApp {
                                 }
                             });
                         if ui
-                            .button(crate::i18n::text("Использовать текущую песню"))
+                            .add_enabled(
+                                self.current_track().is_some(),
+                                egui::Button::new(text("Использовать текущую песню")),
+                            )
                             .clicked()
                         {
                             selected = self.current_track().cloned();
@@ -359,18 +370,11 @@ impl MetrolistApp {
                 }
                 ui.add_space(12.0);
                 launch = ui
-                    .add_enabled(
-                        !self.wave_busy,
-                        egui::Button::new(
-                            RichText::new(crate::i18n::text("▶ Запустить волну"))
-                                .color(Color32::WHITE)
-                                .size(17.0),
-                        )
-                        .fill(accent)
-                        .rounding(24.0)
-                        .min_size(egui::vec2(210.0, 46.0)),
-                    )
-                    .clicked();
+                    .add_enabled_ui(!self.wave_busy, |ui| {
+                        ui::action(ui, text("Запустить волну"), true).clicked()
+                    })
+                    .inner;
+                ui.add_space(space::SM);
                 ui.label(crate::i18n::text(
                     "Запустит первый трек волны. Остальные добавятся в очередь.",
                 ));

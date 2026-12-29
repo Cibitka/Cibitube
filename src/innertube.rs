@@ -8,6 +8,7 @@ const FALLBACK_WEB_VERSION: &str = "1.20240101.01.00";
 #[derive(Clone)]
 pub struct InnertubeClient {
     client: reqwest::Client,
+    music_session: Option<std::sync::Arc<crate::google_oauth::Session>>,
     web_config: std::sync::Arc<tokio::sync::OnceCell<WebClientConfig>>,
 }
 
@@ -54,7 +55,18 @@ impl InnertubeClient {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             client,
+            music_session: None,
             web_config: Default::default(),
+        }
+    }
+
+    pub(crate) fn for_music_account(
+        &self,
+        session: std::sync::Arc<crate::google_oauth::Session>,
+    ) -> Self {
+        Self {
+            music_session: Some(session),
+            ..self.clone()
         }
     }
 
@@ -231,7 +243,35 @@ impl InnertubeClient {
         country: &str,
         cookie: &str,
         auth_user: usize,
+        prefer_originals: bool,
     ) -> Result<Vec<Track>, String> {
+        let json = self.search_json(query, country, cookie, auth_user).await?;
+        let mut rows = Self::search_rows(&json);
+        if prefer_originals {
+            crate::editions::rank_originals(query, &mut rows);
+        }
+        Ok(rows.into_iter().map(|(track, _)| track).collect())
+    }
+
+    pub(crate) async fn preferred_edition(
+        &self,
+        source: &Track,
+        country: &str,
+        cookie: &str,
+        auth_user: usize,
+    ) -> Result<Option<String>, String> {
+        let query = crate::editions::query(source);
+        let json = self.search_json(&query, country, cookie, auth_user).await?;
+        Ok(crate::editions::select(source, &Self::search_rows(&json)))
+    }
+
+    async fn search_json(
+        &self,
+        query: &str,
+        country: &str,
+        cookie: &str,
+        auth_user: usize,
+    ) -> Result<Value, String> {
         let payload = serde_json::json!({
             "context": {
                 "client": {
@@ -267,7 +307,7 @@ impl InnertubeClient {
         let res = req
             .send()
             .await
-            .map_err(|e| crate::localized_format!("Сетевая ошибка: {}", "Network error: {}", e))?
+            .map_err(|_| crate::i18n::text("Нет соединения с YouTube. Проверьте сеть."))?
             .error_for_status()
             .map_err(|e| {
                 crate::localized_format!(
@@ -284,6 +324,10 @@ impl InnertubeClient {
             )
         })?;
 
+        Ok(json)
+    }
+
+    fn search_rows(json: &Value) -> Vec<(Track, &Value)> {
         let mut tracks = Vec::new();
 
         let tabs = json
@@ -303,13 +347,16 @@ impl InnertubeClient {
                             {
                                 for item in contents {
                                     if let Some(track) = Self::parse_item(item) {
-                                        tracks.push(track);
+                                        tracks.push((
+                                            track,
+                                            &item["musicResponsiveListItemRenderer"],
+                                        ));
                                     }
                                 }
                             }
                         } else if let Some(card) = section.get("musicCardShelfRenderer") {
                             if let Some(track) = Self::parse_card(card) {
-                                tracks.push(track);
+                                tracks.push((track, card));
                             }
                         }
                     }
@@ -317,7 +364,7 @@ impl InnertubeClient {
             }
         }
 
-        Ok(tracks)
+        tracks
     }
 
     fn collect_home(node: &Value, tracks: &mut Vec<Track>, playlists: &mut Vec<Playlist>) {
@@ -599,7 +646,7 @@ impl InnertubeClient {
         cookie: &str,
         auth_user: usize,
     ) -> Result<Vec<Playlist>, String> {
-        if cookie.is_empty() {
+        if cookie.is_empty() && self.music_session.is_none() {
             return Err(
                 crate::i18n::text("Для загрузки плейлистов требуется войти в аккаунт").to_string(),
             );
@@ -788,6 +835,11 @@ impl InnertubeClient {
         cookie: &str,
         auth_user: usize,
     ) -> Result<Value, String> {
+        if endpoint == "browse" && self.music_session.is_some() {
+            return self
+                .web_browse_request(endpoint, &mut payload, 0, None)
+                .await;
+        }
         let (auth, origin, referer) = Self::get_sapisid_auth(cookie).ok_or(crate::i18n::text(
             "В Cookie не найдены данные входа YouTube Music.",
         ))?;
@@ -807,7 +859,7 @@ impl InnertubeClient {
         auth_user: usize,
         auth: Option<(&str, String, &str, &str)>,
     ) -> Result<Value, String> {
-        let config = if auth.is_some() {
+        let config = if auth.is_some() || self.music_session.is_some() {
             self.browser_config().await
         } else {
             None
@@ -830,6 +882,11 @@ impl InnertubeClient {
             .header("X-YouTube-Client-Name", "67")
             .header("X-YouTube-Client-Version", version)
             .header("X-Goog-AuthUser", auth_user.to_string());
+        if endpoint == "browse" {
+            if let Some(session) = &self.music_session {
+                request = request.bearer_auth(session.access_token().await?);
+            }
+        }
         if let Some((cookie, authorization, origin, referer)) = auth {
             request = request
                 .header("Cookie", cookie)
@@ -1325,6 +1382,27 @@ impl InnertubeClient {
         (tracks, token)
     }
 
+    fn song_metadata(runs: &Value) -> (String, String) {
+        let mut parts = runs
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|run| run["text"].as_str())
+            .map(str::trim)
+            .filter(|s| !matches!(*s, "" | "•" | "·"));
+        let first = parts.next().unwrap_or_default();
+        let artist = match first {
+            "Песня" | "Трек" | "Song" | "Видео" | "Video" => {
+                parts.next().unwrap_or_default()
+            }
+            _ => first,
+        };
+        let duration = parts
+            .rfind(|s| s.contains(':') && s.chars().all(|c| c.is_ascii_digit() || c == ':'))
+            .unwrap_or_default();
+        (artist.to_owned(), duration.to_owned())
+    }
+
     fn parse_item(item: &Value) -> Option<Track> {
         let r = item.get("musicResponsiveListItemRenderer")?;
 
@@ -1340,30 +1418,17 @@ impl InnertubeClient {
             .collect::<Vec<_>>()
             .join("");
 
-        let mut artist = String::new();
-        let mut duration = String::new();
-
-        if flex.len() > 1 {
-            if let Some(runs1) = flex[1]
-                .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
-                .and_then(|v| v.as_array())
+        let (artist, mut duration) = Self::song_metadata(
+            r.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
+                .unwrap_or(&Value::Null),
+        );
+        if duration.is_empty() {
+            if let Some(text) =
+                r.pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text")
             {
-                let parts: Vec<&str> = runs1
-                    .iter()
-                    .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
-                    .filter(|&t| t != " • ")
-                    .collect();
-                if let Some(first) = parts.first() {
-                    artist = first.to_string();
-                }
-                if let Some(last) = parts.last() {
-                    if last.contains(':') {
-                        duration = last.to_string();
-                    }
-                }
+                duration = Self::runs_text(text);
             }
         }
-
         let video_id = Self::playlist_row_video_id(r)?.to_owned();
 
         let thumbnail = r
@@ -1393,11 +1458,7 @@ impl InnertubeClient {
             .and_then(|v| v.as_str())?
             .to_string();
 
-        let artist = card
-            .pointer("/subtitle/runs/0/text")
-            .and_then(|v| v.as_str())
-            .unwrap_or(crate::i18n::text("Неизвестный"))
-            .to_string();
+        let (artist, duration_text) = Self::song_metadata(&card["subtitle"]["runs"]);
 
         let video_id = card
             .pointer("/buttons/0/buttonRenderer/command/watchEndpoint/videoId")
@@ -1427,8 +1488,12 @@ impl InnertubeClient {
         Some(Track {
             id: video_id,
             title,
-            artist,
-            duration_text: String::new(),
+            artist: if artist.is_empty() {
+                crate::i18n::text("Неизвестный").to_owned()
+            } else {
+                artist
+            },
+            duration_text,
             thumbnail_url: thumbnail,
         })
     }
@@ -1438,6 +1503,34 @@ impl InnertubeClient {
 mod tests {
     use super::*;
     use crate::browser_auth::BrowserAuth;
+
+    #[test]
+    fn edition_metadata_from_playlist_and_search() {
+        let item = serde_json::json!({"musicResponsiveListItemRenderer":{
+            "playlistItemData":{"videoId":"source"},
+            "flexColumns":[
+                {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Example"}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Artist"}]}}}
+            ],
+            "fixedColumns":[{"musicResponsiveListItemFixedColumnRenderer":{"text":{"simpleText":"2:30"}}}]
+        }});
+        let track = InnertubeClient::parse_item(&item).unwrap();
+        assert_eq!(track.duration_text, "2:30");
+        let card = serde_json::json!({"musicCardShelfRenderer":{
+            "title":{"runs":[{"text":"Example"}]},
+            "subtitle":{"runs":[{"text":"Песня"},{"text":" • "},{"text":"Artist"},{"text":" • "},{"text":"2:31"}]},
+            "navigationEndpoint":{"watchEndpoint":{"videoId":"alternative"}},
+            "subtitleBadges":[{"musicInlineBadgeRenderer":{"icon":{"iconType":"MUSIC_EXPLICIT_BADGE"}}}]
+        }});
+        let json = serde_json::json!({"contents":{"tabbedSearchResultsRenderer":{"tabs":[
+            {"tabRenderer":{"content":{"sectionListRenderer":{"contents":[card]}}}}
+        ]}}});
+        let rows = InnertubeClient::search_rows(&json);
+        assert_eq!(
+            crate::editions::select(&track, &rows).as_deref(),
+            Some("alternative")
+        );
+    }
 
     #[test]
     fn reads_public_web_music_configuration() {

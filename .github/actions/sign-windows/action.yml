@@ -1,0 +1,58 @@
+name: Sign a Cibitube executable
+description: Obtain and verify an embedded, timestamped Authenticode signature
+inputs:
+  file:
+    description: Path to the player or setup executable
+    required: true
+  configuration:
+    description: SignPath artifact configuration slug
+    required: true
+  token:
+    description: SignPath submitter token
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Upload the single executable for source verification
+      id: unsigned
+      uses: actions/upload-artifact@v4
+      with:
+        name: unsigned-${{ inputs.configuration }}-${{ github.run_attempt }}
+        path: ${{ inputs.file }}
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0
+
+    - name: Request Authenticode signature
+      uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+      with:
+        api-token: ${{ inputs.token }}
+        organization-id: ${{ env.SIGNPATH_ORGANIZATION_ID }}
+        project-slug: ${{ env.SIGNPATH_PROJECT }}
+        signing-policy-slug: ${{ env.SIGNPATH_POLICY }}
+        artifact-configuration-slug: ${{ inputs.configuration }}
+        github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+        parameters: |
+          version: ${{ toJSON(env.SIGNPATH_VERSION) }}
+        wait-for-completion: true
+        wait-for-completion-timeout-in-seconds: 3600
+        output-artifact-directory: ${{ runner.temp }}/signed-${{ inputs.configuration }}
+
+    - name: Verify the publisher and timestamp before replacing the input
+      shell: pwsh
+      env:
+        ORIGINAL: ${{ inputs.file }}
+        SIGNED_DIR: ${{ runner.temp }}/signed-${{ inputs.configuration }}
+      run: |
+        $signed = Join-Path $env:SIGNED_DIR (Split-Path -Leaf $env:ORIGINAL)
+        $signature = Get-AuthenticodeSignature -LiteralPath $signed
+        if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+            $null -eq $signature.TimeStamperCertificate) {
+          throw "Missing or invalid timestamped Authenticode signature on $signed"
+        }
+        $publisher = $signature.SignerCertificate.GetNameInfo('SimpleName', $false)
+        if ($publisher -ne $env:WINDOWS_PUBLISHER) {
+          throw "Unexpected publisher on $signed"
+        }
+        Copy-Item -LiteralPath $signed -Destination $env:ORIGINAL -Force
+        Write-Host "Verified $env:ORIGINAL ($publisher)"

@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -386,7 +385,7 @@ impl Updater {
         let base = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
         let matches_base = Self::verify_sha256(&fs::read(&base).ok()?, &patch.base_sha256);
         if !matches_base
-            || !Command::new("zstd")
+            || !crate::background_command("zstd")
                 .arg("--version")
                 .output()
                 .ok()?
@@ -410,7 +409,7 @@ impl Updater {
         use std::io::{Read, Write};
         use std::process::Stdio;
         const LIMIT: u64 = 128 * 1024 * 1024;
-        let mut child = Command::new("zstd")
+        let mut child = crate::background_command("zstd")
             .args(["-q", "-d", "-c", "--patch-from"])
             .arg(base)
             .arg("-")
@@ -475,18 +474,22 @@ impl Updater {
 
     pub fn open_releases_page() {
         #[cfg(target_os = "linux")]
-        let _ = Command::new("xdg-open").arg(Self::RELEASES_URL).spawn();
+        let _ = crate::background_command("xdg-open")
+            .arg(Self::RELEASES_URL)
+            .spawn();
         #[cfg(target_os = "macos")]
-        let _ = Command::new("open").arg(Self::RELEASES_URL).spawn();
+        let _ = crate::background_command("open")
+            .arg(Self::RELEASES_URL)
+            .spawn();
         #[cfg(target_os = "windows")]
-        let _ = Command::new("cmd")
+        let _ = crate::background_command("cmd")
             .args(["/C", "start", "", Self::RELEASES_URL])
             .spawn();
     }
 
     pub fn restart() {
         if let Ok(exe) = Self::exe_path() {
-            let _ = Command::new(exe).spawn();
+            let _ = crate::background_command(exe).spawn();
         }
         std::process::exit(0);
     }
@@ -519,7 +522,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn zstd_patch_round_trip_through_updater() {
-        if !Command::new("zstd")
+        if !crate::background_command("zstd")
             .arg("--version")
             .output()
             .is_ok_and(|output| output.status.success())
@@ -542,7 +545,7 @@ mod tests {
         changed.splice(16_000..16_128, [42; 800]);
         fs::write(&base, &original).unwrap();
         fs::write(&target, &changed).unwrap();
-        let patch = Command::new("zstd")
+        let patch = crate::background_command("zstd")
             .args(["-q", "-c", "--patch-from"])
             .arg(&base)
             .arg(&target)

@@ -1,0 +1,12 @@
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="Cibitube-Setup-x64.exe" original-filename="Cibitube-Setup-x64.exe"
+             product-name="Cibitube" company-name="Cibitka"
+             product-version="${version}" file-version="${version}">
+      <authenticode-sign/>
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

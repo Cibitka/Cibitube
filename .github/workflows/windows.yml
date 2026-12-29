@@ -1,0 +1,46 @@
+name: Windows GUI
+
+on:
+  push:
+    branches: [main, 'update-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build Windows x64
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Verify GUI subsystem and package the player
+        run: python scripts/package_windows.py target/x86_64-pc-windows-msvc/release/cibitube.exe dist
+      - name: Prepare NSIS
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis --yes --no-progress
+          }
+      - name: Build Windows installer
+        run: python scripts/build_installer.py dist target/installer/Cibitube-Setup-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cibitube-Setup-x64
+          path: target/installer/Cibitube-Setup-x64.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cibitube-windows-x86_64
+          path: dist/
+          if-no-files-found: error

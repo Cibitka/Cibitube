@@ -1,7 +1,6 @@
 use crate::models::AccountProfile;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,6 +10,10 @@ pub struct AppSettings {
     pub(crate) pet: crate::pet::PetSettings,
     pub account_name: Option<String>,
     pub google_cookie: String,
+    #[serde(skip_serializing_if = "Self::temporary_oauth")]
+    pub(crate) google_oauth: Option<crate::google_oauth::Profile>,
+    pub(crate) other_google_accounts: Vec<crate::google_oauth::Profile>,
+    hidden_google_playlists: std::collections::HashMap<String, Vec<String>>,
     pub auth_user_index: usize,
     pub available_accounts: Vec<AccountProfile>,
 
@@ -32,10 +35,8 @@ pub struct AppSettings {
     hidden_youtube_playlists: std::collections::HashMap<usize, Vec<String>>,
 
     // 2. Тема и оформление
-    pub theme_mode: usize, // 0 = AMOLED Black, 1 = Dark Slate, 2 = Light
-    pub accent_color_idx: usize,
-    pub custom_accent_color: [u8; 3],
-    pub use_custom_accent: bool,
+    #[serde(flatten)]
+    pub(crate) appearance: crate::theme::Appearance,
     pub high_refresh_rate: bool,
     pub landscape_scaling: bool,
     pub dynamic_icon_colors: bool,
@@ -82,10 +83,14 @@ pub struct AppSettings {
     pub hide_status_bar_fullscreen: bool,
     pub default_nav_tab: usize,
     pub slim_nav_bar: bool,
+    pub side_panel_open: bool,
+    pub side_panel_lyrics: bool,
     pub grid_cell_size: usize,
 
     // 7. Аудио и качество
     pub audio_quality: String,
+    pub prefer_explicit: bool,
+    pub prefer_originals: bool,
     pub audio_normalization: bool,
     pub cover_ambient_light: bool,
     pub ambient_pulse_strength: u8,
@@ -153,6 +158,9 @@ impl Default for AppSettings {
             pet: Default::default(),
             account_name: None,
             google_cookie: String::new(),
+            google_oauth: None,
+            other_google_accounts: Vec::new(),
+            hidden_google_playlists: Default::default(),
             auth_user_index: 0,
             available_accounts: Vec::new(),
 
@@ -171,10 +179,7 @@ impl Default for AppSettings {
             show_uploaded_playlist: true,
             hidden_youtube_playlists: Default::default(),
 
-            theme_mode: 0,
-            accent_color_idx: 0,
-            custom_accent_color: [29, 185, 84],
-            use_custom_accent: false,
+            appearance: Default::default(),
             high_refresh_rate: true,
             landscape_scaling: false,
             dynamic_icon_colors: true,
@@ -216,9 +221,13 @@ impl Default for AppSettings {
             hide_status_bar_fullscreen: true,
             default_nav_tab: 0,
             slim_nav_bar: false,
+            side_panel_open: true,
+            side_panel_lyrics: false,
             grid_cell_size: 1,
 
             audio_quality: "High (320 kbps)".to_string(),
+            prefer_explicit: false,
+            prefer_originals: false,
             audio_normalization: true,
             cover_ambient_light: false,
             ambient_pulse_strength: 15,
@@ -256,19 +265,46 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    fn temporary_oauth(profile: &Option<crate::google_oauth::Profile>) -> bool {
+        profile.as_ref().is_none_or(|p| p.slot.is_empty())
+    }
+
+    pub(crate) fn youtube_cookie(&self) -> &str {
+        if self.google_oauth.is_some() {
+            ""
+        } else {
+            &self.google_cookie
+        }
+    }
+
+    pub(crate) fn active_name(&self) -> Option<&str> {
+        self.google_oauth
+            .as_ref()
+            .map(|p| p.name.as_str())
+            .or(self.account_name.as_deref())
+    }
+
     pub(crate) fn youtube_playlist_hidden(&self, id: &str) -> bool {
         let id = id.strip_prefix("VL").unwrap_or(id);
-        self.hidden_youtube_playlists
-            .get(&self.auth_user_index)
-            .is_some_and(|hidden| hidden.iter().any(|item| item == id))
+        match &self.google_oauth {
+            Some(p) => self.hidden_google_playlists.get(&p.channel),
+            None => self.hidden_youtube_playlists.get(&self.auth_user_index),
+        }
+        .is_some_and(|hidden| hidden.iter().any(|item| item == id))
     }
 
     pub(crate) fn set_youtube_playlist_hidden(&mut self, id: &str, hidden: bool) {
         let id = id.strip_prefix("VL").unwrap_or(id);
-        let ids = self
-            .hidden_youtube_playlists
-            .entry(self.auth_user_index)
-            .or_default();
+        let ids = match &self.google_oauth {
+            Some(p) => self
+                .hidden_google_playlists
+                .entry(p.channel.clone())
+                .or_default(),
+            None => self
+                .hidden_youtube_playlists
+                .entry(self.auth_user_index)
+                .or_default(),
+        };
         ids.retain(|item| item != id);
         if hidden {
             ids.push(id.to_owned());
@@ -322,29 +358,23 @@ impl AppSettings {
         Self::load_from(&Self::config_path())
     }
 
+    pub(crate) fn try_save_to(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        // A unique private sibling also avoids retaining a stale .tmp file's permissions.
+        let mut file = tempfile::NamedTempFile::new_in(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(".")),
+        )?;
+        let json = serde_json::to_vec_pretty(self)?;
+        file.write_all(&json)?;
+        file.flush()?;
+        file.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    }
+
     pub fn save_to(&self, path: &Path) {
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp_path = path.with_extension("tmp");
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut options = OpenOptions::new();
-                options.write(true).create(true).truncate(true).mode(0o600);
-                if let Ok(mut f) = options.open(&tmp_path) {
-                    if f.write_all(json.as_bytes()).is_ok() && f.flush().is_ok() {
-                        let _ = fs::rename(&tmp_path, path);
-                    }
-                }
-            }
-
-            #[cfg(not(unix))]
-            {
-                if fs::write(&tmp_path, &json).is_ok() {
-                    let _ = fs::rename(&tmp_path, path);
-                }
-            }
-        }
+        let _ = self.try_save_to(path);
     }
 
     pub fn save(&self) {
@@ -369,6 +399,20 @@ mod tests {
         assert!(saved.youtube_playlist_hidden("VLPLexample"));
         saved.set_youtube_playlist_hidden("PLexample", false);
         assert!(!saved.youtube_playlist_hidden("VLPLexample"));
+    }
+
+    #[test]
+    fn edition_preference_is_opt_in_and_persists() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.prefer_explicit);
+        assert!(!settings.prefer_originals);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        settings.prefer_explicit = true;
+        settings.prefer_originals = true;
+        settings.save_to(&path);
+        let restored = AppSettings::load_from(&path);
+        assert!(restored.prefer_explicit && restored.prefer_originals);
     }
 
     #[test]

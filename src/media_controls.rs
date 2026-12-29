@@ -239,22 +239,6 @@ impl Service {
     }
 }
 
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct LyricsSnapshot {
-    pub track_id: String,
-    pub title: String,
-    pub artist: String,
-    pub playing: bool,
-    pub position_secs: f64,
-    pub duration_secs: f64,
-    pub english: bool,
-    pub revision: u64,
-    pub synced: bool,
-    pub available: bool,
-    pub active: Option<usize>,
-    pub lines: Option<Vec<String>>,
-}
-
 #[derive(Default)]
 struct LyricContent {
     track_id: Option<String>,
@@ -282,50 +266,20 @@ impl TerminalService {
                 content.lyrics.clone(),
             )
         };
-        let track_id = state.track.as_ref().map_or("", |track| track.id.as_str());
-        let lyrics = lyrics.filter(|_| owner.as_deref() == Some(track_id));
-        let synced = lyrics.as_ref().is_some_and(|lyrics| lyrics.is_synced);
-        let position_ms = (state.position / 1000)
-            .saturating_add(state.lyrics_offset)
-            .max(0) as u64;
-        let active = lyrics.as_ref().filter(|_| synced).and_then(|lyrics| {
-            lyrics
-                .lines
-                .iter()
-                .rposition(|line| line.start_ms <= position_ms)
-        });
-        let changed = known_track != track_id || known_revision != revision;
-        let lines = changed.then(|| {
-            lyrics.as_ref().map_or_else(Vec::new, |lyrics| {
-                if lyrics.lines.is_empty() {
-                    lyrics.plain.lines().map(str::to_owned).collect()
-                } else {
-                    lyrics.lines.iter().map(|line| line.text.clone()).collect()
-                }
-            })
-        });
-        let snapshot = LyricsSnapshot {
-            track_id: track_id.to_owned(),
-            title: state
-                .track
-                .as_ref()
-                .map_or_else(String::new, |track| track.title.clone()),
-            artist: state
-                .track
-                .as_ref()
-                .map_or_else(String::new, |track| track.artist.clone()),
+        let snapshot = crate::lyric_snapshot::Playback {
+            track: state.track.as_ref(),
             playing: state.loaded && state.playing,
             position_secs: state.position as f64 / 1_000_000.0,
             duration_secs: state.duration as f64 / 1_000_000.0,
-            english: crate::i18n::is_english(),
+            offset: state.lyrics_offset,
+        }
+        .snapshot(
+            owner.as_deref(),
+            lyrics.as_deref(),
             revision,
-            synced,
-            available: lyrics
-                .as_ref()
-                .is_some_and(|lyrics| !lyrics.lines.is_empty() || !lyrics.plain.trim().is_empty()),
-            active,
-            lines,
-        };
+            known_track,
+            known_revision,
+        );
         serde_json::to_string(&snapshot)
             .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
     }

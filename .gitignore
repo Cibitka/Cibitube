@@ -76,3 +76,7 @@ start-agy.py
 test-guard.py
 *.sqlite
 *.sqlite3
+
+# Local Google Desktop OAuth clients
+client_secret*.json
+google-oauth*.json

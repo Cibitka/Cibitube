@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+#[cfg(not(windows))]
 pub(crate) fn pick_file(title: &str, filter: &str) -> Result<Option<PathBuf>, String> {
     let mut command = file_dialog(title, filter);
     let result = command.output().map_err(|_| {
@@ -18,42 +19,44 @@ pub(crate) fn pick_file(title: &str, filter: &str) -> Result<Option<PathBuf>, St
     Ok((!path.is_empty()).then(|| PathBuf::from(path)))
 }
 
-#[cfg(target_os = "windows")]
-fn file_dialog(title: &str, filter: &str) -> std::process::Command {
-    let mut command = std::process::Command::new("powershell.exe");
-    let filter = filter.split_once('|').map_or(
-        crate::i18n::text("Все файлы|*.*").to_owned(),
-        |(title, patterns)| {
-            format!(
-                "{}|{}",
-                title.trim(),
-                patterns.split_whitespace().collect::<Vec<_>>().join(";")
-            )
-        },
-    );
-    command
-        .env("CIBITUBE_DIALOG_TITLE", title)
-        .env("CIBITUBE_DIALOG_FILTER", filter)
-        .args([
-            "-NoProfile",
-            "-STA",
-            "-Command",
-            r#"
-            $ErrorActionPreference = 'Stop'
-            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-            Add-Type -AssemblyName System.Windows.Forms
-            $dialog = New-Object System.Windows.Forms.OpenFileDialog
-            $dialog.Title = $env:CIBITUBE_DIALOG_TITLE
-            $dialog.Filter = $env:CIBITUBE_DIALOG_FILTER
-            if ($dialog.ShowDialog() -eq 'OK') { [Console]::WriteLine($dialog.FileName) }
-        "#,
-        ]);
-    command
+#[cfg(windows)]
+pub(crate) fn pick_file(title: &str, filter: &str) -> Result<Option<PathBuf>, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut buffer = vec![0u16; 32768];
+    let (label, patterns) = filter.split_once('|').unwrap_or(("Files", "*.*"));
+    let filter: Vec<_> = format!(
+        "{}\0{}\0\0",
+        label.trim(),
+        patterns.split_whitespace().collect::<Vec<_>>().join(";")
+    )
+    .encode_utf16()
+    .collect();
+    let title: Vec<_> = title.encode_utf16().chain([0]).collect();
+    // The UTF-16 buffers stay alive until the synchronous native dialog returns.
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrTitle: title.as_ptr(),
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return if unsafe { CommDlgExtendedError() } == 0 {
+            Ok(None)
+        } else {
+            Err(crate::i18n::text("Не удалось открыть диалог выбора файла.").into())
+        };
+    }
+    let len = buffer.iter().position(|v| *v == 0).unwrap_or(buffer.len());
+    Ok(Some(std::ffi::OsString::from_wide(&buffer[..len]).into()))
 }
 
 #[cfg(target_os = "macos")]
 fn file_dialog(title: &str, _filter: &str) -> std::process::Command {
-    let mut command = std::process::Command::new("osascript");
+    let mut command = crate::background_command("osascript");
     command.args([
         "-e",
         r#"
@@ -74,7 +77,7 @@ fn file_dialog(title: &str, _filter: &str) -> std::process::Command {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn file_dialog(title: &str, filter: &str) -> std::process::Command {
-    let mut command = std::process::Command::new("zenity");
+    let mut command = crate::background_command("zenity");
     command.args([
         "--file-selection",
         "--title",
@@ -111,7 +114,7 @@ pub(crate) fn validate_audio(path: &Path) -> Result<PathBuf, String> {
     let input = path.to_str().ok_or(crate::i18n::text(
         "Путь к файлу содержит неподдерживаемые символы.",
     ))?;
-    let output = std::process::Command::new("ffprobe")
+    let output = crate::background_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -144,7 +147,7 @@ pub(crate) fn open_folder(path: &str) -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(application)
+    crate::background_command(application)
         .arg(path)
         .spawn()
         .map(|_| ())

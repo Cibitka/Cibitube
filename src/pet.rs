@@ -1,8 +1,9 @@
 use crate::app::{AppEvent, MetrolistApp};
-use eframe::egui::{self, Color32, Id, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, Id, Pos2, Rect, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub(crate) const PLAYER_PANEL: &str = "pet-now-playing-panel";
 const SIDE: f32 = 58.0;
 const LEGACY_ROWS: u32 = 8;
 const SEATED_SINGING_ROWS: u32 = 9;
@@ -22,6 +23,21 @@ pub(crate) struct PetSettings {
     position: [f32; 2],
     custom: bool,
     size: f32,
+}
+
+impl PetSettings {
+    fn side(&self) -> f32 {
+        self.size.clamp(36.0, 128.0)
+    }
+
+    pub(crate) fn player_column_width(&self, available: f32, preferred: f32) -> f32 {
+        // Keep the column centered, with room for a full sprite on either end
+        // of the control panel. Do not change the user's size or saved anchor.
+        let margin = if self.enabled { self.side() } else { 0.0 };
+        preferred
+            .min((available - 2.0 * margin).max(280.0))
+            .min(available)
+    }
 }
 
 impl Default for PetSettings {
@@ -121,7 +137,39 @@ pub(crate) fn clear_surfaces(ctx: &egui::Context) {
         data.get_temp_mut_or_default::<Vec<Surface>>(surfaces_id())
             .clear();
         data.remove::<Rect>(Id::new("pet-active-lyric"));
+        data.remove::<Rect>(Id::new("pet-track-text"));
     });
+}
+
+pub(crate) fn register_track_text(ctx: &egui::Context, id: Id, text: Rect) {
+    register_surface(ctx, id, text, false);
+    if text.is_positive() {
+        ctx.data_mut(|data| data.insert_temp(Id::new("pet-track-text"), text));
+    }
+}
+
+// Stay on the same platform when a resize puts the track name under the pet.
+// The saved anchor stays intact so expanding the player restores the chosen spot.
+fn beside_track_text(pet: Rect, row: Rect, bounds: Rect, support: Option<Surface>) -> Option<f32> {
+    if !pet.intersects(row) || pet.bottom() - pet.height() * 0.08 <= row.top() + 0.5 {
+        return None;
+    }
+    // Prefer a complete fit, then the closest edge. In very small windows the
+    // transparent sprite margins may extend behind the row, without hiding the sprite.
+    let center = pet.width() / 2.0;
+    [row.left() - pet.width() - 4.0, row.right() + 4.0]
+        .into_iter()
+        .map(|x| x.clamp(bounds.left(), bounds.right()))
+        .filter(|&x| {
+            !row.x_range().contains(x + center)
+                && support.is_none_or(|surface| surface.rect.x_range().contains(x + center))
+        })
+        .min_by(|a, b| {
+            let overlap = |x: f32| (row.right().min(x + pet.width()) - row.left().max(x)).max(0.0);
+            overlap(*a)
+                .total_cmp(&overlap(*b))
+                .then_with(|| (a - pet.left()).abs().total_cmp(&(b - pet.left()).abs()))
+        })
 }
 
 pub(crate) fn register_surface(ctx: &egui::Context, id: Id, rect: Rect, button: bool) {
@@ -247,6 +295,45 @@ fn target_button(ctx: &egui::Context) -> Option<egui::Response> {
         .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
 }
 
+fn interactive_under_pet(ctx: &egui::Context, pet: Rect) -> Option<Rect> {
+    let pointer = ctx.input(|input| input.pointer.hover_pos())?;
+    if !pet.contains(pointer) {
+        return None;
+    }
+    let ids = ctx.interaction_snapshot(|hit| hit.contains_pointer.clone());
+    ids.iter()
+        .filter_map(|id| ctx.read_response(*id))
+        .filter(|response| {
+            response.enabled()
+                && (response.sense.click
+                    || (response.sense.drag && response.rect.height() <= 150.0))
+                && response.interact_rect.contains(pointer)
+        })
+        .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+        .map(|response| response.interact_rect)
+}
+
+fn visible_pet_regions(pet: Rect, shelter: Option<Rect>) -> Vec<Rect> {
+    let Some(shelter) = shelter
+        .map(|rect| rect.intersect(pet))
+        .filter(|rect| rect.is_positive())
+    else {
+        return vec![pet];
+    };
+    vec![
+        Rect::from_min_max(pet.min, Pos2::new(pet.right(), shelter.top())),
+        Rect::from_min_max(Pos2::new(pet.left(), shelter.bottom()), pet.max),
+        Rect::from_min_max(
+            Pos2::new(pet.left(), shelter.top()),
+            Pos2::new(shelter.left(), shelter.bottom()),
+        ),
+        Rect::from_min_max(
+            Pos2::new(shelter.right(), shelter.top()),
+            Pos2::new(pet.right(), shelter.bottom()),
+        ),
+    ]
+}
+
 fn sprite_frame(pose: Pose, age: f64) -> u32 {
     let frame = (age * 8.0) as u32;
     match pose {
@@ -275,7 +362,7 @@ fn sprite_direction(look: Vec2, columns: u32) -> u32 {
     sector.rem_euclid(8) as u32
 }
 
-fn paint_builtin(ui: &egui::Ui, rect: Rect, pose: Pose, time: f64, look: Vec2) {
+fn paint_builtin(painter: &egui::Painter, rect: Rect, pose: Pose, time: f64, look: Vec2) {
     let t = time as f32;
     let scale = rect.width() / SIDE;
     let v = |x, y| Vec2::new(x, y) * scale;
@@ -290,7 +377,8 @@ fn paint_builtin(ui: &egui::Ui, rect: Rect, pose: Pose, time: f64, look: Vec2) {
         _ => 0.0,
     };
     let seated = matches!(pose, Pose::Sit | Pose::SitSing | Pose::Offline);
-    let center = rect.center() + v(0.0, 5.0 - hop + if seated { 5.0 } else { 0.0 });
+    // The seated body extends 22 design units below its center.
+    let center = rect.center() + v(0.0, if seated { 6.0 } else { 5.0 - hop });
     let coat = if pose == Pose::Offline {
         Color32::from_rgb(142, 155, 174)
     } else {
@@ -299,7 +387,6 @@ fn paint_builtin(ui: &egui::Ui, rect: Rect, pose: Pose, time: f64, look: Vec2) {
     .gamma_multiply(opacity);
     let dark = Color32::from_rgb(53, 37, 57).gamma_multiply(opacity);
     let pale = Color32::from_rgb(255, 231, 199).gamma_multiply(opacity);
-    let painter = ui.painter();
     painter.circle_filled(
         center + v(0.0, 9.0),
         (if seated { 13.0 } else { 11.0 }) * scale,
@@ -312,7 +399,7 @@ fn paint_builtin(ui: &egui::Ui, rect: Rect, pose: Pose, time: f64, look: Vec2) {
             _ => (0.0, 0.0),
         };
         painter.circle_filled(
-            center + v(side * 9.0 + stride, 17.0 - lift),
+            center + v(side * 9.0 + stride, if seated { 18.0 } else { 17.0 - lift }),
             4.0 * scale,
             coat,
         );
@@ -382,12 +469,15 @@ impl Pet {
             self.probe = Some(rx);
             let ctx = ctx.clone();
             tokio::spawn(async move {
-                let online = reqwest::Client::new()
-                    .head("https://music.youtube.com/")
-                    .timeout(std::time::Duration::from_secs(4))
-                    .send()
-                    .await
-                    .is_ok();
+                let online = match crate::http::client() {
+                    Ok(client) => client
+                        .head("https://music.youtube.com/")
+                        .timeout(std::time::Duration::from_secs(4))
+                        .send()
+                        .await
+                        .is_ok(),
+                    Err(_) => false,
+                };
                 let _ = tx.send(online);
                 ctx.request_repaint();
             });
@@ -588,6 +678,18 @@ impl Pet {
             return Some(Pose::Climb);
         }
 
+        // A pet resting on the window floor can end up inside the controls
+        // when the player opens or shrinks. Keep it anchored as the panel moves.
+        if self.perch.is_none() {
+            if let Some(panel) = surfaces.iter().find(|s| s.id == Id::new(PLAYER_PANEL)) {
+                if visible(panel) && feet.y >= panel.rect.top() {
+                    let anchor = panel.anchor(feet.x);
+                    *pos = clamp(panel.landing(anchor, side));
+                    self.perch = Some((panel.id, anchor));
+                }
+            }
+        }
+
         if !self.game || self.menu || now < self.game_resume_at {
             return None;
         }
@@ -655,6 +757,7 @@ impl Pet {
     }
 
     fn render(&mut self, ctx: &egui::Context, settings: &mut PetSettings, singing: bool) -> bool {
+        let reduced = ctx.style().animation_time == 0.;
         let (now, pointer) = ctx.input(|input| (input.time, input.pointer.hover_pos()));
         let mut changed = false;
         if settings.enabled != self.was_enabled {
@@ -675,7 +778,7 @@ impl Pet {
                 self.game = false;
             }
         }
-        if self.animation.is_some_and(|(_, start)| now - start >= 0.5) {
+        if reduced || self.animation.is_some_and(|(_, start)| now - start >= 0.5) {
             self.animation = None;
         }
         if !settings.enabled && self.animation.is_none() {
@@ -689,8 +792,7 @@ impl Pet {
 
         let screen = ctx.screen_rect();
         let side = settings
-            .size
-            .clamp(36.0, 128.0)
+            .side()
             .min(screen.width().min(screen.height()).max(1.0));
         let travel = (screen.size() - Vec2::splat(side)).max(Vec2::splat(1.0));
         let bounds = Rect::from_min_size(
@@ -725,7 +827,13 @@ impl Pet {
                 .filter(|surface| surface.rect.contains(pointer) && surface.supports(bounds, side))
                 .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
         });
-        if self.needs_gravity && self.drag.is_none() {
+        // An unsupported pet can also be left midair by a drop or a taller window.
+        let unsupported = (!self.game || !surfaces.iter().any(|s| s.supports(bounds, side)))
+            && self.perch.is_none()
+            && self.jump.is_none()
+            && self.recovery.is_none()
+            && pos.y < bounds.bottom();
+        if (self.needs_gravity || unsupported) && self.drag.is_none() {
             self.needs_gravity = false;
             self.jump = None;
             self.recovery = None;
@@ -748,8 +856,19 @@ impl Pet {
         } else {
             None
         };
+        let track_text = ctx.data(|data| data.get_temp::<Rect>(Id::new("pet-track-text")));
         if let (Some((_, offset)), Some(pointer)) = (self.drag, pointer) {
             pos = clamp(pointer - offset);
+        } else if motion.is_none() {
+            if let Some(text) = track_text {
+                let support = self
+                    .perch
+                    .and_then(|(id, _)| surfaces.iter().find(|s| s.id == id).copied());
+                let rect = Rect::from_min_size(pos, Vec2::splat(side));
+                if let Some(x) = beside_track_text(rect, text, bounds, support) {
+                    pos.x = x;
+                }
+            }
         }
         self.pos = Some(pos);
 
@@ -778,31 +897,42 @@ impl Pet {
                 pose == Pose::Sit && matches!(previous, Pose::SitSing | Pose::Offline);
             self.pose = Some((pose, if already_seated { now - 0.5 } else { now }));
         }
-        let age = now - self.pose.map_or(started, |(_, at)| at);
+        // Keep physical supports and dragging responsive without a decorative idle loop.
+        let age = if reduced && motion.is_none() {
+            0.5
+        } else {
+            now - self.pose.map_or(started, |(_, at)| at)
+        };
         let enabled = settings.enabled;
-        let area = egui::Area::new(Id::new("cibitube-pet"))
-            .order(egui::Order::Foreground)
-            // Keep the interactive hitbox at the starting position while dragging.
-            // The pointer can then see the controls behind the painted pet.
-            .fixed_pos(self.drag.map_or(pos, |(origin, _)| origin))
-            .interactable(enabled)
-            .show(ctx, |ui| {
-                let (rect, response) =
-                    ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
-                let rect = Rect::from_min_size(pos, rect.size());
-                let lyric = if settings.follow_lyrics {
-                    ctx.data(|data| data.get_temp::<Rect>(Id::new("pet-active-lyric")))
-                } else {
-                    None
-                };
-                let focus = lyric
-                    .map(|row| row.center())
-                    .or(pointer.filter(|_| settings.follow));
-                let look = match pose {
-                    Pose::Run => Vec2::new((pos.x - previous_pos.x).signum(), 0.0),
-                    Pose::Fall => Vec2::new(0.0, 1.0),
-                    _ => focus.map_or(Vec2::ZERO, |point| (point - rect.center()).normalized()),
-                };
+        let pet_rect = Rect::from_min_size(pos, Vec2::splat(side));
+        let underneath = interactive_under_pet(ctx, pet_rect);
+        let pet_hovered =
+            enabled && underneath.is_none() && pointer.is_some_and(|p| pet_rect.contains(p));
+        let shelter = underneath.filter(|_| self.drag.is_none());
+        {
+            let rect = pet_rect;
+            let lyric = if settings.follow_lyrics {
+                ctx.data(|data| data.get_temp::<Rect>(Id::new("pet-active-lyric")))
+            } else {
+                None
+            };
+            let focus = lyric
+                .map(|row| row.center())
+                .or(pointer.filter(|_| settings.follow));
+            let look = match pose {
+                Pose::Run => Vec2::new((pos.x - previous_pos.x).signum(), 0.0),
+                Pose::Fall => Vec2::new(0.0, 1.0),
+                _ => focus.map_or(Vec2::ZERO, |point| (point - rect.center()).normalized()),
+            };
+            // Only a hovered control occludes the sprite, never an entire title row.
+            let clips = visible_pet_regions(rect, shelter);
+            for clip in clips.into_iter().filter(|clip| clip.is_positive()) {
+                let painter = ctx
+                    .layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        Id::new("cibitube-pet-paint"),
+                    ))
+                    .with_clip_rect(clip);
                 if let Some(texture) = &self.texture {
                     let [width, height] = texture.size();
                     let (columns, rows) = sprite_grid(width as u32, height as u32)
@@ -819,14 +949,13 @@ impl Pet {
                         Pos2::new(column / columns as f32, row / rows as f32),
                         Pos2::new((column + 1.0) / columns as f32, (row + 1.0) / rows as f32),
                     );
-                    ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+                    painter.image(texture.id(), rect, uv, Color32::WHITE);
                 } else {
-                    paint_builtin(ui, rect, pose, age, look);
+                    paint_builtin(&painter, rect, pose, age, look);
                 }
-                response
-            });
-        let response = area.inner;
-        if response.drag_started() {
+            }
+        }
+        if self.drag.is_none() && pet_hovered && ctx.input(|i| i.pointer.primary_pressed()) {
             self.drag = Some((pos, pointer.map_or(Vec2::splat(side / 2.0), |p| p - pos)));
             self.menu = false;
             self.game = false;
@@ -834,14 +963,16 @@ impl Pet {
             self.jump = None;
             self.recovery = None;
         }
-        if response.drag_stopped() {
+        if self.drag.is_some() && ctx.input(|i| !i.pointer.primary_down()) {
             self.drag = None;
             let landing = if let Some(surface) = drop_target {
                 let anchor = surface.anchor(pointer.map_or(surface.rect.center().x, |p| p.x));
                 self.perch = Some((surface.id, anchor));
                 clamp(surface.landing(anchor, side))
             } else {
-                self.pos.unwrap_or(pos)
+                self.needs_gravity = true;
+                ctx.request_repaint();
+                pos
             };
             self.pos = Some(landing);
             settings.position = [
@@ -858,9 +989,9 @@ impl Pet {
             let over_menu = self.menu
                 && pointer.is_some_and(|p| {
                     self.menu_rect
-                        .is_some_and(|rect| rect.union(response.rect).expand(5.0).contains(p))
+                        .is_some_and(|rect| rect.union(pet_rect).expand(5.0).contains(p))
                 });
-            self.menu = response.hovered() || response.clicked() || over_menu;
+            self.menu = (pet_hovered || over_menu) && shelter.is_none();
             if self.menu {
                 let x = if pos.x + side + 190.0 <= screen.right() {
                     pos.x + side + 3.0
@@ -910,6 +1041,7 @@ impl Pet {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         } else if focused
             && !minimized
+            && !reduced
             && (self.animation.is_some()
                 || matches!(pose, Pose::Sing | Pose::SitSing | Pose::Offline)
                 || (pose == Pose::Sit && age < 0.4)
@@ -1092,6 +1224,152 @@ impl MetrolistApp {
 mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, RawInput};
+
+    #[test]
+    fn player_leaves_room_for_the_entire_sprite_after_resize() {
+        let settings = PetSettings {
+            enabled: true,
+            size: 128.0,
+            ..Default::default()
+        };
+        let side = settings.side();
+        for width in [680.0, 760.0, 1280.0, 680.0] {
+            let available = width - 16.0;
+            let column = settings.player_column_width(available, 500.0);
+            let row =
+                Rect::from_center_size(Pos2::new(width / 2.0, 285.0), Vec2::new(column, 36.0));
+            let bounds = Rect::from_min_max(Pos2::ZERO, Pos2::new(width - side, 470.0 - side));
+            for x in [row.left(), row.right() - side] {
+                let pet = Rect::from_min_size(Pos2::new(x, 200.0), Vec2::splat(side));
+                let free_x = beside_track_text(pet, row, bounds, None).unwrap();
+                assert!(bounds.x_range().contains(free_x));
+                assert!(!pet.translate(Vec2::new(free_x - x, 0.0)).intersects(row));
+            }
+        }
+        assert_eq!(settings.player_column_width(1264.0, 500.0), 500.0);
+        assert_eq!(
+            PetSettings::default().player_column_width(664.0, 498.0),
+            498.0
+        );
+    }
+
+    #[test]
+    fn floor_pet_follows_resized_controls_without_covering_the_title() {
+        let ctx = egui::Context::default();
+        let mut pet = Pet {
+            pos: Some(Pos2::new(230.0, 342.0)),
+            was_enabled: true,
+            next_probe: f64::INFINITY,
+            ..Default::default()
+        };
+        let mut settings = PetSettings {
+            enabled: true,
+            size: 128.0,
+            ..Default::default()
+        };
+        for height in [470.0, 780.0, 470.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(680.0, height));
+            let panel =
+                Rect::from_min_size(Pos2::new(8.0, height - 152.0), Vec2::new(664.0, 144.0));
+            let row = Rect::from_min_size(Pos2::new(136.0, height - 200.0), Vec2::new(408.0, 36.0));
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    clear_surfaces(ctx);
+                    register_surface(ctx, Id::new(PLAYER_PANEL), panel, false);
+                    register_track_text(ctx, Id::new("title"), row);
+                    pet.render(ctx, &mut settings, false);
+                },
+            );
+            let sprite = Rect::from_min_size(pet.pos.unwrap(), Vec2::splat(settings.side()));
+            assert!(!sprite.intersects(row));
+            assert!(screen.contains_rect(sprite));
+            assert!((sprite.top() + sprite.height() * 0.92 - panel.top()).abs() < 0.5);
+        }
+    }
+
+    #[test]
+    fn large_pet_moves_beside_title_without_leaving_its_perch() {
+        let bounds = Rect::from_min_max(Pos2::ZERO, Pos2::new(578.0, 368.0));
+        let pet = Rect::from_min_size(Pos2::new(83.0, 224.0), Vec2::splat(102.0));
+        let text = Rect::from_min_size(Pos2::new(90.0, 270.0), Vec2::new(170.0, 34.0));
+        let x = beside_track_text(pet, text, bounds, None).unwrap();
+        assert_eq!(x, 264.0);
+        let full_row = Rect::from_min_max(text.min, Pos2::new(590.0, text.bottom()));
+        assert_eq!(beside_track_text(pet, full_row, bounds, None), Some(0.0));
+        let button = Surface {
+            id: Id::new("narrow button"),
+            rect: Rect::from_min_size(Pos2::new(100.0, 318.0), Vec2::new(70.0, 30.0)),
+            button: true,
+            parent: None,
+        };
+        assert_eq!(beside_track_text(pet, text, bounds, Some(button)), None);
+        for clip in visible_pet_regions(pet, Some(text)) {
+            assert!(!clip.intersect(text).is_positive());
+        }
+        let seated = pet.translate(Vec2::new(0.0, text.top() - pet.bottom() + 8.0));
+        assert_eq!(beside_track_text(seated, text, bounds, None), None);
+    }
+
+    #[test]
+    fn button_behind_the_pet_remains_clickable_and_hides_the_pet_menu() {
+        let ctx = egui::Context::default();
+        let mut pet = Pet {
+            pos: Some(Pos2::new(100.0, 80.0)),
+            was_enabled: true,
+            next_probe: f64::INFINITY,
+            ..Pet::default()
+        };
+        let mut settings = PetSettings {
+            enabled: true,
+            ..PetSettings::default()
+        };
+        let pointer = Pos2::new(120.0, 110.0);
+        let mut clicked = false;
+        for frame in 0..5 {
+            let mut events = vec![Event::PointerMoved(pointer)];
+            if frame == 2 || frame == 3 {
+                events.push(Event::PointerButton {
+                    pos: pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed: frame == 2,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+                    time: Some(frame as f64 * 0.05),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        clicked |= ui
+                            .put(
+                                Rect::from_min_size(Pos2::new(90.0, 100.0), Vec2::new(120.0, 30.0)),
+                                egui::Button::new("Under pet"),
+                            )
+                            .clicked();
+                    });
+                    pet.render(ctx, &mut settings, false);
+                },
+            );
+        }
+        assert!(clicked);
+        assert!(pet.drag.is_none());
+        assert!(!pet.menu);
+        let shelter = Rect::from_min_size(Pos2::new(90.0, 100.0), Vec2::new(120.0, 30.0));
+        for clip in visible_pet_regions(
+            Rect::from_min_size(Pos2::new(100.0, 80.0), Vec2::splat(SIDE)),
+            Some(shelter),
+        ) {
+            assert!(!clip.intersect(shelter).is_positive());
+        }
+    }
 
     #[test]
     fn sitting_stops_on_last_frame_and_diagonals_are_distinct() {
@@ -1303,8 +1581,19 @@ mod tests {
 
     #[test]
     fn startup_pet_falls_onto_a_surface_and_stays_there() {
+        check_fall(false);
+    }
+
+    #[test]
+    fn released_pet_falls_even_after_initial_spawn() {
+        check_fall(true);
+    }
+
+    fn check_fall(released: bool) {
         let ctx = egui::Context::default();
         let mut pet = Pet {
+            was_enabled: released,
+            drag: released.then_some((Pos2::ZERO, Vec2::ZERO)),
             next_probe: f64::INFINITY,
             ..Pet::default()
         };

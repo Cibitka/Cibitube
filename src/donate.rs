@@ -1,5 +1,4 @@
 use crate::i18n::tr;
-use std::process::Command;
 
 #[allow(dead_code)]
 pub struct DonateConfig {
@@ -30,9 +29,11 @@ pub fn open_boosty_donate() {
 
 pub fn open_donation_url(url: &str) {
     #[cfg(target_os = "linux")]
-    let _ = Command::new("xdg-open").arg(url).spawn();
+    let _ = crate::background_command("xdg-open").arg(url).spawn();
     #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(url).spawn();
+    let _ = crate::background_command("open").arg(url).spawn();
     #[cfg(target_os = "windows")]
-    let _ = Command::new("cmd").args(["/C", "start", url]).spawn();
+    let _ = crate::background_command("cmd")
+        .args(["/C", "start", url])
+        .spawn();
 }

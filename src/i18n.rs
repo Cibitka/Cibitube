@@ -305,6 +305,7 @@ mod tests {
 
     #[test]
     fn existing_messages_change_language_without_translating_song_names() {
+        assert_eq!(message_in("Вход отменён.", true), "Sign-in cancelled.");
         assert_eq!(message_in("Добавлен трек «Пауза»", true), "Added “Пауза”");
         assert_eq!(message_in("Added “Пауза”", false), "Добавлен трек «Пауза»");
         assert_eq!(message_in("Локальный файл (LRC)", true), "Local file (LRC)");

@@ -25,12 +25,6 @@ jobs:
             archive_name: cibitube-linux-x86_64.tar.gz
             is_linux: true
             experimental: false
-          - os: windows-latest
-            target: windows-x86_64
-            bin_name: cibitube.exe
-            archive_name: cibitube-windows-x86_64.zip
-            is_linux: false
-            experimental: true
           - os: macos-latest
             target: macos-arm64
             bin_name: cibitube
@@ -43,7 +37,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -61,11 +55,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            cp "target/release/cibitube.exe" "dist/cibitube.exe"
-            7z a "dist/${{ matrix.archive_name }}" "./dist/cibitube.exe"
-            rm -f "dist/cibitube.exe"
-          elif [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
             # Загружаем raw-бинарник 'cibitube' ТОЛЬКО из Linux-джобы, чтобы не перезаписать его Mach-O бинарником macOS!
             cp "target/release/cibitube" "dist/cibitube"
             chmod +x "dist/cibitube"
@@ -84,6 +74,95 @@ jobs:
         with:
           name: desktop-${{ matrix.target }}
           path: dist/*
+
+  build-windows:
+    needs: [ci]
+    runs-on: windows-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: windows-release
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SIGN_WINDOWS: ${{ vars.WINDOWS_SIGNING_ENABLED }}
+      SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+      SIGNPATH_PROJECT: ${{ vars.SIGNPATH_PROJECT }}
+      SIGNPATH_POLICY: ${{ vars.SIGNPATH_POLICY }}
+      WINDOWS_PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}
+    steps:
+      - name: Check release signing configuration
+        shell: pwsh
+        env:
+          TOKEN_PRESENT: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+        run: |
+          if ($env:SIGN_WINDOWS -ne 'true') {
+            if ($env:SIGN_WINDOWS -or $env:TOKEN_PRESENT -eq 'true' -or $env:SIGNPATH_ORGANIZATION_ID -or
+                $env:SIGNPATH_PROJECT -or $env:SIGNPATH_POLICY -or $env:WINDOWS_PUBLISHER) {
+              throw "Incomplete Windows signing configuration"
+            }
+            Write-Warning "Windows preview is unsigned"
+            exit 0
+          }
+          if ($env:GITHUB_REF -notlike 'refs/tags/v*' -or $env:TOKEN_PRESENT -ne 'true' -or
+              !$env:SIGNPATH_ORGANIZATION_ID -or !$env:SIGNPATH_PROJECT -or
+              !$env:SIGNPATH_POLICY -or !$env:WINDOWS_PUBLISHER) {
+            throw "Signing requires a version tag and a configured windows-release environment"
+          }
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build Windows GUI with the static MSVC runtime
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Match the build to the tagged product version
+        if: env.SIGN_WINDOWS == 'true'
+        shell: pwsh
+        run: |
+          $version = (Get-Item target/x86_64-pc-windows-msvc/release/cibitube.exe).VersionInfo.ProductVersion
+          if ($version -notmatch '^\d+\.\d+\.\d+\.0$' -or $version -ne "$($env:GITHUB_REF_NAME.Substring(1)).0") {
+            throw "Windows product version does not match the release tag"
+          }
+          "SIGNPATH_VERSION=$version" >> $env:GITHUB_ENV
+      - name: Sign the player before packaging
+        if: env.SIGN_WINDOWS == 'true'
+        uses: ./.github/actions/sign-windows
+        with:
+          file: target/x86_64-pc-windows-msvc/release/cibitube.exe
+          configuration: player
+          token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      - name: Prepare NSIS
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis --yes --no-progress
+          }
+      - name: Stage the same player for setup and the portable archive
+        run: python scripts/package_windows.py target/x86_64-pc-windows-msvc/release/cibitube.exe windows-package
+      - name: Build Windows installer
+        run: python scripts/build_installer.py windows-package dist/Cibitube-Setup-x64.exe
+      - name: Sign the finished installer
+        if: env.SIGN_WINDOWS == 'true'
+        uses: ./.github/actions/sign-windows
+        with:
+          file: dist/Cibitube-Setup-x64.exe
+          configuration: installer
+          token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      - name: Create portable ZIP
+        shell: bash
+        working-directory: windows-package
+        run: 7z a -tzip ../dist/cibitube-windows-x86_64.zip ./*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-x86_64
+          path: |
+            dist/Cibitube-Setup-x64.exe
+            dist/cibitube-windows-x86_64.zip
+          if-no-files-found: error
 
   build-android-apk:
     runs-on: ubuntu-latest
@@ -132,11 +211,11 @@ jobs:
 
   publish-release:
     # Зависим от обязательного прохождения CI и сборки desktop
-    needs: [ci, build-desktop]
+    needs: [ci, build-desktop, build-windows]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Download desktop artifacts
         uses: actions/download-artifact@v4
@@ -167,6 +246,7 @@ jobs:
         shell: bash
         run: |
           printf 'При переходе с v0.2.10 и более ранних версий установите обновление вручную.\n' > release-notes.md
+          printf '\n[Code signing policy](https://github.com/Cibitka/Cibitube/blob/%s/docs/WINDOWS_SIGNING.md)\n' "$GITHUB_SHA" >> release-notes.md
           cat release-notes.md
 
       - name: Create GitHub Release
@@ -176,6 +256,7 @@ jobs:
             release-assets/cibitube
             release-assets/cibitube-linux-x86_64.tar.gz
             release-assets/cibitube-linux-from-v*.zst
+            release-assets/Cibitube-Setup-x64.exe
             release-assets/cibitube-windows-x86_64.zip
             release-assets/cibitube-macos-arm64.tar.gz
             release-assets/cibitube-android.apk
