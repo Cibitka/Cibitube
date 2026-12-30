@@ -112,6 +112,23 @@ impl MetrolistApp {
             ui.label(RichText::new(crate::i18n::message(error)).color(self.theme.error));
         }
         if self.settings.google_oauth.is_some() {
+            ui.label(crate::localized_format!(
+                "Если Google не открыл медиатеку, используйте сохранённый вход Music или активный профиль в {}. Проверьте выбранный аккаунт в браузере. Сохранённый профиль Google останется в списке.",
+                "If Google could not open your library, use the saved Music session or the active account in {}. Your saved Google profile stays available.", sign_in_browser()));
+            if ui::action(
+                ui,
+                &crate::localized_format!("Войти в YouTube Music", "Sign in to YouTube Music"),
+                false,
+            )
+            .clicked()
+            {
+                if self.settings.google_cookie.is_empty() {
+                    self.connect_youtube(Some(0), BrowserAuth::firefox_sessions);
+                } else {
+                    let cookie = self.settings.google_cookie.clone();
+                    self.connect_youtube(None, move || Ok(vec![cookie]));
+                }
+            }
             return;
         }
         ui.separator();

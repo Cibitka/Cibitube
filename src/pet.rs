@@ -10,7 +10,7 @@ const SEATED_SINGING_ROWS: u32 = 9;
 const ROWS: u32 = 10;
 const LEGACY_COLUMNS: u32 = 16;
 const COLUMNS: u32 = 36;
-const PROMPT: &str = "Сделай или дополни лист кадров питомца для Cibitube. Если я приложил PNG, используй того же персонажа и сохрани стиль, пропорции, размер клетки и точку опоры. PNG должен быть прозрачным, с десятью строками и 36 столбцами. Для нового персонажа используй клетку 96×96 пикселей (итого 3456×960). Если я приложил лист на 36 столбцов и 9 строк, сохрани его и дорисуй только десятую строку.\n\nВ каждой строке девять групп по четыре кадра. Порядок групп: вправо, вправо-вниз, вниз, влево-вниз, влево, влево-вверх, вверх, вправо-вверх, прямо. В старом листе на 16 столбцов группы идут в порядке влево, вправо, вверх, вниз. Перенеси этих четыре группы как есть на соответствующие места и дорисуй для каждой позы отдельные кадры для четырёх диагоналей и взгляда прямо. Поворачивай голову и глаза, сохраняя пропорции персонажа и положение тела.\n\nПорядок строк: появление, стояние, сидение, залезание на кнопку, нет интернета, пение стоя, бег, исчезание, пение сидя, падение. В 10-й строке покажи четыре кадра падения для каждого направления. Сначала персонаж теряет опору, затем поджимает ноги, разводит руки для равновесия, а в последнем кадре готовится к приземлению. Держи персонажа внутри клетки. Перемещение вниз выполняет приложение. Последний кадр сидения — неподвижная поза. В строке пения сидя меняется только рот относительно последнего кадра сидения в том же направлении. Если пение сидя уже есть, сохрани готовые кадры. Верни готовый PNG без разделителей и подписей.";
+const PROMPT: &str = "Сделай или дополни лист кадров питомца для Cibitube. Если я приложил PNG, используй того же персонажа и сохрани стиль, пропорции, размер клетки и точку опоры. PNG должен быть прозрачным, с десятью строками и 36 столбцами. Для нового персонажа используй клетку 96×96 пикселей (итого 3456×960). Если я приложил лист на 36 столбцов и 9 строк, сохрани его и дорисуй только десятую строку.\n\nВ каждой строке девять групп по четыре кадра. Порядок групп: вправо, вправо-вниз, вниз, влево-вниз, влево, влево-вверх, вверх, вправо-вверх, прямо. В старом листе на 16 столбцов группы идут в порядке влево, вправо, вверх, вниз. Перенеси этих четыре группы как есть на соответствующие места и дорисуй для каждой позы отдельные кадры для четырёх диагоналей и взгляда прямо. Поворачивай голову и глаза, сохраняя пропорции персонажа и положение тела.\n\nПорядок строк: появление, стояние, сидение, залезание на кнопку, нет интернета, пение стоя, бег, исчезание, пение сидя, падение. В 10-й строке покажи четыре кадра падения для каждого направления. Сначала персонаж теряет опору, затем поджимает ноги, разводит руки для равновесия, а в последнем кадре готовится к приземлению. Держи персонажа внутри клетки. Перемещение вниз выполняет приложение. Последний кадр сидения — неподвижная поза. В строке пения сидя меняется только рот относительно последнего кадра сидения в том же направлении. Если пение сидя уже есть, сохрани готовые кадры. Верни готовый PNG без разделителей и подписей. Перед отправкой проверь программно: ровно 36×10 квадратных ячеек, без полей и промежутков, до 8 МБ, фон с альфа-каналом 0. Не рисуй шахматную сетку. Не меняй размер всего листа. Если нужно, собери PNG из отдельных кадров скриптом.";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -257,6 +257,109 @@ fn sprite_grid(width: u32, height: u32) -> Option<(u32, u32)> {
         })
 }
 
+// Some generators rasterize a checkerboard and return 25 uneven columns.
+// Locate gutters near the expected pitch instead of stretching the entire sheet.
+fn normalize_generated(mut sheet: image::RgbaImage) -> Result<image::RgbaImage, String> {
+    let err = || {
+        crate::localized_format!(
+            "Не удалось распознать 25×10 кадров. Нужен PNG с прозрачным фоном.",
+            "Could not identify 25×10 frames. Use a transparent PNG."
+        )
+    };
+    let opaque = sheet.pixels().all(|p| p[3] == 255);
+    let mut ink = vec![0u32; sheet.height() as usize];
+    let mut columns = vec![0u32; sheet.width() as usize];
+    let mut light = 0;
+    for (x, y, p) in sheet.enumerate_pixels_mut() {
+        let [r, g, b, a] = p.0;
+        let lo = r.min(g).min(b);
+        if opaque && lo > 175 && r.max(g).max(b) - lo < 22 {
+            light += 1;
+            p[3] = 0;
+        } else if a > 90 && lo < 150 {
+            ink[y as usize] += 1;
+            columns[x as usize] += 1;
+        }
+    }
+    if opaque && light < sheet.width() * sheet.height() / 4 {
+        return Err(err());
+    }
+    let gutters = |hist: &[u32], count: usize, slack: usize| {
+        let mut edges = vec![0];
+        for i in 1..count {
+            let ideal = i * hist.len() / count;
+            let at = (ideal - slack..=ideal + slack)
+                .min_by_key(|&n| hist[n] * 3 + n.abs_diff(ideal) as u32)
+                .unwrap();
+            edges.push(at as u32);
+        }
+        edges.push(hist.len() as u32);
+        edges
+    };
+    let xs = gutters(&columns, 25, columns.len() / 175);
+    let ys = gutters(&ink, 10, ink.len() / 26);
+    // Reject photographs and flat backgrounds: require visible gaps on both axes.
+    let distinct = |hist: &[u32], edges: &[u32]| {
+        let mean = hist.iter().sum::<u32>() / hist.len() as u32;
+        mean > 0
+            && edges[1..edges.len() - 1]
+                .iter()
+                .filter(|n| hist[**n as usize] < mean / 2)
+                .count()
+                * 4
+                >= edges.len() * 3 - 6
+    };
+    if !distinct(&columns, &xs) || !distinct(&ink, &ys) {
+        return Err(err());
+    }
+    let mut out = image::RgbaImage::new(36 * 80, 10 * 80);
+    for (row, yy) in ys.windows(2).enumerate() {
+        let mut filled = 0;
+        for (col, xx) in xs.windows(2).enumerate() {
+            let mut cell =
+                image::imageops::crop_imm(&sheet, xx[0], yy[0], xx[1] - xx[0], yy[1] - yy[0])
+                    .to_image();
+            if opaque {
+                // Remove the generator's red/black separators, not character clothing.
+                let width = cell.width() as usize;
+                for y in 0..cell.height() {
+                    if (0..cell.width())
+                        .filter(|x| cell.get_pixel(*x, y)[3] > 0)
+                        .count()
+                        * 10
+                        > width * 9
+                    {
+                        for x in 0..cell.width() {
+                            cell.get_pixel_mut(x, y)[3] = 0;
+                        }
+                    }
+                }
+            }
+            if cell.pixels().filter(|p| p[3] > 0).count() > 120 {
+                filled += 1
+            }
+            let frame = image::DynamicImage::ImageRgba8(cell)
+                .resize(78, 78, image::imageops::FilterType::Lanczos3)
+                .into_rgba8();
+            for dst in 0..36 {
+                if (dst * 24 + 17) / 35 != col {
+                    continue;
+                }
+                image::imageops::replace(
+                    &mut out,
+                    &frame,
+                    (dst * 80 + (80 - frame.width() as usize) / 2) as i64,
+                    (row * 80 + 79 - frame.height() as usize) as i64,
+                );
+            }
+        }
+        if filled < 18 {
+            return Err(err());
+        }
+    }
+    Ok(out)
+}
+
 fn decode_sprite(path: &Path) -> Result<(Vec<u8>, egui::ColorImage), String> {
     const MAX_FILE: u64 = 8 * 1024 * 1024;
     if std::fs::metadata(path).map_or(true, |meta| !meta.is_file() || meta.len() > MAX_FILE) {
@@ -266,6 +369,20 @@ fn decode_sprite(path: &Path) -> Result<(Vec<u8>, egui::ColorImage), String> {
     let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&bytes))
         .map_err(|_| crate::i18n::text("Файл должен быть PNG."))?;
     let (width, height) = image::ImageDecoder::dimensions(&decoder);
+    if (1024..=3072).contains(&width) && width.abs_diff(height.saturating_mul(3)) <= 4 {
+        let raw = image::DynamicImage::from_decoder(decoder)
+            .map_err(|e| e.to_string())?
+            .into_rgba8();
+        let normalized = normalize_generated(raw)?;
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        normalized
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        return Ok((
+            bytes.into_inner(),
+            egui::ColorImage::from_rgba_unmultiplied([2880, 800], normalized.as_raw()),
+        ));
+    }
     if sprite_grid(width, height).is_none() {
         return Err(
             crate::i18n::text("Нужен PNG с квадратными кадрами: 36 столбцов с 8–10 строками (16–128 пикселей) или 16 столбцов с 8–10 строками (16–256 пикселей).")
@@ -295,7 +412,7 @@ fn target_button(ctx: &egui::Context) -> Option<egui::Response> {
         .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
 }
 
-fn interactive_under_pet(ctx: &egui::Context, pet: Rect) -> Option<Rect> {
+fn interactive_under_pet(ctx: &egui::Context, pet: Rect) -> Option<(Rect, f32)> {
     let pointer = ctx.input(|input| input.pointer.hover_pos())?;
     if !pet.contains(pointer) {
         return None;
@@ -310,7 +427,52 @@ fn interactive_under_pet(ctx: &egui::Context, pet: Rect) -> Option<Rect> {
                 && response.interact_rect.contains(pointer)
         })
         .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
-        .map(|response| response.interact_rect)
+        .map(|response| {
+            let radius = ctx
+                .data(|d| d.get_temp::<f32>(response.id.with("pet-radius")))
+                .unwrap_or_default();
+            let rect = if radius > 0. && response.rect.width() == response.rect.height() {
+                Rect::from_center_size(response.rect.center(), Vec2::splat(2. * radius))
+            } else {
+                response.interact_rect
+            };
+            (rect, radius)
+        })
+}
+
+// Clip on physical pixel boundaries so opposite corners stay visible around a round control.
+fn contour_regions(pet: Rect, control: Rect, radius: f32, scale: f32) -> Vec<Rect> {
+    let r = radius.min(control.size().min_elem() * 0.5);
+    if r <= 0. || !control.intersects(pet) {
+        return visible_pet_regions(pet, Some(control));
+    }
+    let mut regions = Vec::new();
+    let mut y = pet.top();
+    let mid = control.shrink(r.min(control.height() * 0.49999));
+    while y < pet.bottom() {
+        let next = if y < control.top() {
+            control.top()
+        } else if y >= control.bottom() {
+            pet.bottom()
+        } else if y >= mid.top() && y < mid.bottom() {
+            mid.bottom()
+        } else {
+            ((y * scale + 0.001).floor() + 1.) / scale
+        };
+        let end = next.min(pet.bottom()).max(y + 0.001);
+        let strip = Rect::from_min_max(Pos2::new(pet.left(), y), Pos2::new(pet.right(), end));
+        let center = (y + end) * 0.5;
+        let dy = center - center.clamp(mid.top(), mid.bottom());
+        let inset = r - (r * r - dy * dy).max(0.).sqrt();
+        let mask = control.shrink2(Vec2::new(inset, 0.));
+        regions.extend(
+            visible_pet_regions(strip, Some(mask))
+                .into_iter()
+                .filter(Rect::is_positive),
+        );
+        y = end;
+    }
+    regions
 }
 
 fn visible_pet_regions(pet: Rect, shelter: Option<Rect>) -> Vec<Rect> {
@@ -925,7 +1087,10 @@ impl Pet {
                 _ => focus.map_or(Vec2::ZERO, |point| (point - rect.center()).normalized()),
             };
             // Only a hovered control occludes the sprite, never an entire title row.
-            let clips = visible_pet_regions(rect, shelter);
+            let clips = shelter.map_or_else(
+                || vec![rect],
+                |(button, r)| contour_regions(rect, button, r, ctx.pixels_per_point()),
+            );
             for clip in clips.into_iter().filter(|clip| clip.is_positive()) {
                 let painter = ctx
                     .layer_painter(egui::LayerId::new(
@@ -1388,6 +1553,42 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn rounded_occlusion_keeps_corner_visible() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(40.));
+        let parts = contour_regions(rect, rect, 20., 1.);
+        assert!(parts.iter().any(|r| r.contains(Pos2::new(1., 1.))));
+        assert!(!parts.iter().any(|r| r.contains(rect.center())));
+    }
+
+    #[test]
+    fn generated_sheet_import() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = if let Some(file) = std::env::var_os("CIBITUBE_QA_SHEET") {
+            PathBuf::from(file)
+        } else {
+            let path = temp.path().join("sheet.png");
+            image::RgbaImage::from_fn(2048, 682, |x, y| {
+                if (15..65).contains(&(x % 82)) && (10..56).contains(&(y % 68)) {
+                    image::Rgba([50, 80, 40, 255])
+                } else {
+                    image::Rgba([220, 220, 220, 255])
+                }
+            })
+            .save(&path)
+            .unwrap();
+            path
+        };
+        let (bytes, image) = decode_sprite(&file).unwrap();
+        assert_eq!(image.size, [2880, 800]);
+        assert!(image.pixels.iter().any(|p| p.a() == 0));
+        assert!(image.pixels.iter().any(|p| p.a() > 240));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("normalized.png");
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(decode_sprite(&path).unwrap().1.size, image.size);
     }
 
     #[test]

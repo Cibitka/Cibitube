@@ -5,6 +5,25 @@ use sha1::{Digest, Sha1};
 const MUSIC_ORIGIN: &str = "https://music.youtube.com";
 const FALLBACK_WEB_VERSION: &str = "1.20240101.01.00";
 
+// Display only structured diagnostic identifiers, never error bodies or request URLs.
+fn music_denial(body: &Value) -> &str {
+    [
+        "/error/details/0/reason",
+        "/error/errors/0/reason",
+        "/error/status",
+    ]
+    .into_iter()
+    .filter_map(|path| body.pointer(path)?.as_str())
+    .find(|value| {
+        !value.is_empty()
+            && value.len() <= 64
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    })
+    .unwrap_or("FORBIDDEN")
+}
+
 #[derive(Clone)]
 pub struct InnertubeClient {
     client: reqwest::Client,
@@ -703,6 +722,9 @@ impl InnertubeClient {
                     continue;
                 }
                 Err(error) => {
+                    if self.music_session.is_some() && error.contains("HTTP 403") {
+                        return Err(error);
+                    }
                     last_error = Some(error);
                     continue;
                 }
@@ -866,26 +888,26 @@ impl InnertubeClient {
         };
         let version = config.map_or(FALLBACK_WEB_VERSION, |config| &config.version);
         payload["context"] = serde_json::json!({
-            "client": {"clientName": "WEB_REMIX", "clientVersion": version, "hl": "ru", "gl": "RU"},
+            "client": {"clientName": "WEB_REMIX", "clientVersion": version, "hl": "ru"},
             "user": {}
         });
         let mut request = self
             .client
             .post(format!("{MUSIC_ORIGIN}/youtubei/v1/{endpoint}"))
-            .query(&[
-                ("alt", "json"),
-                ("prettyPrint", "false"),
-                ("authuser", &auth_user.to_string()),
-            ])
+            .query(&[("alt", "json"), ("prettyPrint", "false")])
             .timeout(std::time::Duration::from_secs(15))
             .header("Origin", MUSIC_ORIGIN)
             .header("X-YouTube-Client-Name", "67")
-            .header("X-YouTube-Client-Version", version)
-            .header("X-Goog-AuthUser", auth_user.to_string());
-        if endpoint == "browse" {
-            if let Some(session) = &self.music_session {
-                request = request.bearer_auth(session.access_token().await?);
-            }
+            .header("X-YouTube-Client-Version", version);
+        // Browser account selectors, a visitor ID and the web project's API key
+        // must never be mixed with a desktop OAuth client's bearer credentials.
+        let oauth = self.music_session.as_ref().filter(|_| endpoint == "browse");
+        if let Some(session) = oauth {
+            request = request.bearer_auth(session.access_token().await?);
+        } else {
+            request = request
+                .query(&[("authuser", auth_user)])
+                .header("X-Goog-AuthUser", auth_user.to_string());
         }
         if let Some((cookie, authorization, origin, referer)) = auth {
             request = request
@@ -894,7 +916,7 @@ impl InnertubeClient {
                 .header("X-Origin", origin)
                 .header("Referer", referer);
         }
-        if let Some(config) = config {
+        if let Some(config) = config.filter(|_| oauth.is_none()) {
             request = request.query(&[("key", &config.api_key)]);
             if let Some(visitor) = &config.visitor_data {
                 payload["context"]["client"]["visitorData"] = serde_json::json!(visitor);
@@ -918,6 +940,13 @@ impl InnertubeClient {
                     "Сессия YouTube Music истекла. Войди в аккаунт заново.",
                 )
                 .into())
+            }
+            403 if oauth.is_some() => {
+                let body = response.json::<Value>().await.unwrap_or_default();
+                let reason = music_denial(&body);
+                return Err(crate::localized_format!(
+                    "Google подключён, но YouTube Music отклонил запрос медиатеки (HTTP 403, {}). В аккаунтах выберите «Войти в YouTube Music».",
+                    "Google is connected, but YouTube Music rejected library access (HTTP 403, {}). Choose Sign in to YouTube Music in Accounts.",reason));
             }
             403 => {
                 return Err(crate::i18n::text(
@@ -1501,6 +1530,22 @@ impl InnertubeClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn denial_uses_only_structured_codes() {
+        assert_eq!(
+            super::music_denial(
+                &serde_json::json!({"error":{"details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}})
+            ),
+            "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+        );
+        assert_eq!(
+            super::music_denial(
+                &serde_json::json!({"error":{"message":"private","status":"https://example.org"}})
+            ),
+            "FORBIDDEN"
+        );
+    }
+
     use super::*;
     use crate::browser_auth::BrowserAuth;
 

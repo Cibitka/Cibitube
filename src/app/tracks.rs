@@ -42,11 +42,77 @@ enum Action {
     Next,
     Append,
     AddToPlaylist,
+    Move(usize),
     Up,
     Down,
     Remove,
     Relink,
     AttachLyrics,
+}
+
+struct QueueDrag {
+    index: usize,
+    track: String,
+}
+
+pub(super) fn queue_drag(response: &egui::Response, index: usize, track: &Track) {
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        egui::DragAndDrop::set_payload(
+            &response.ctx,
+            QueueDrag {
+                index,
+                track: track.id.clone(),
+            },
+        );
+    }
+}
+
+// Use the virtual list's origin so a drag can outlive its source row while scrolling.
+pub(super) fn queue_drop(
+    ui: &Ui,
+    first: usize,
+    height: f32,
+    queue: &[Track],
+    accent: Color32,
+) -> Option<(usize, usize)> {
+    let drag = egui::DragAndDrop::payload::<QueueDrag>(ui.ctx())?;
+    if queue.get(drag.index)?.id != drag.track {
+        return None;
+    }
+    let pos = ui.ctx().pointer_interact_pos()?;
+    let rows = ui.max_rect();
+    let viewport = ui.clip_rect();
+    if !viewport.contains(pos) || !rows.x_range().contains(pos.x) {
+        return None;
+    }
+    let step = height + ui.spacing().item_spacing.y;
+    let offset = (pos.y - rows.top() + ui.spacing().item_spacing.y * 0.5) / step;
+    let target = (first + offset.floor() as usize).min(queue.len() - 1);
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    if target != drag.index {
+        let y = rows.top()
+            + (target as f32 - first as f32) * step
+            + if target > drag.index { height } else { 0. };
+        ui.painter()
+            .hline(rows.x_range(), y, Stroke::new(3_f32, accent));
+    }
+    if ui.input(|i| i.pointer.primary_released()) {
+        egui::DragAndDrop::take_payload::<QueueDrag>(ui.ctx());
+        return (target != drag.index).then_some((drag.index, target));
+    }
+    let edge = 28.;
+    let speed = ((edge - (pos.y - viewport.top())).max(0.)
+        - (edge - (viewport.bottom() - pos.y)).max(0.))
+        / edge;
+    if speed != 0. {
+        let dt = ui.input(|i| i.stable_dt.min(0.05));
+        ui.scroll_with_delta_animation(
+            Vec2::new(0., speed * 520. * dt),
+            egui::style::ScrollAnimation::none(),
+        );
+        ui.ctx().request_repaint();
+    }
+    None
 }
 
 fn options(
@@ -203,6 +269,7 @@ impl MetrolistApp {
             ))
             .auto_shrink([false, false])
             .show_rows(ui, 60., tracks.len(), |ui, range| {
+                let first = range.start;
                 for index in range {
                     let track = tracks.track(index);
                     if let Some(action) = ui
@@ -212,6 +279,13 @@ impl MetrolistApp {
                         .inner
                     {
                         clicked = Some((index, action));
+                    }
+                }
+                if kind == Collection::Queue {
+                    if let Some((from, to)) =
+                        queue_drop(ui, first, 60., &self.queue, self.theme.primary)
+                    {
+                        clicked = Some((from, Action::Move(to)));
                     }
                 }
             });
@@ -247,7 +321,15 @@ impl MetrolistApp {
         let missing = kind.downloads() && self.local_art(ui.ctx(), track).0 == Some(false);
         let mut hit = r;
         hit.max.x -= if show_download { 120. } else { 82. };
-        let row = ui.interact(hit, ui.id().with("play-row"), Sense::click());
+        let sense = if kind == Collection::Queue {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let row = ui.interact(hit, ui.id().with("play-row"), sense);
+        if kind == Collection::Queue {
+            queue_drag(&row, index, track);
+        }
         let hint = if missing {
             text("Перепривязать файл")
         } else {
@@ -522,6 +604,7 @@ impl MetrolistApp {
             Action::AddToPlaylist => self.open_playlist_picker(ui.ctx(), track),
             Action::Relink => self.pick_replacement_audio(track),
             Action::AttachLyrics => self.pick_lyrics_for_track(track.id),
+            Action::Move(to) => self.move_queue_entry(index, to),
             Action::Up => self.move_queue_entry(index, index.saturating_sub(1)),
             Action::Down => self.move_queue_entry(index, index + 1),
             Action::Remove if kind.downloads() => {
@@ -534,7 +617,7 @@ impl MetrolistApp {
                 if let Some(current) = &mut self.current_index {
                     *current -= usize::from(index < *current);
                 }
-                self.prefetched_track = None;
+                self.prefetch_plan = None;
                 self.save_queue_state();
             }
             Action::Remove => {}
@@ -596,6 +679,67 @@ mod tests {
         frame(false, Some(Key::Escape));
         assert_eq!(frame(false, None), Some(2));
         assert!(!ctx.memory(|m| m.is_popup_open(popup)));
+    }
+
+    #[test]
+    fn drag_queue_rows_in_both_sizes() {
+        use egui::{Event, PointerButton, RawInput};
+        let queue: Vec<_> = (0..4)
+            .map(|i| Track {
+                id: (i % 2).to_string(),
+                artist: String::new(),
+                title: i.to_string(),
+                duration_text: String::new(),
+                thumbnail_url: None,
+            })
+            .collect();
+        for height in [54., 60.] {
+            for (from, to) in [(3, 0), (0, 2), (1, 1)] {
+                let ctx = egui::Context::default();
+                let mut moved = None;
+                let mut clicked = None;
+                let mut centers = [Pos2::ZERO; 4];
+                for frame in 0..5 {
+                    let pos = centers[if frame < 3 { from } else { to }];
+                    let mut input = RawInput::default();
+                    input.events.push(Event::PointerMoved(pos));
+                    if frame == 2 || frame == 4 {
+                        input.events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: frame == 2,
+                            modifiers: Default::default(),
+                        });
+                    }
+                    let _ = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            egui::ScrollArea::vertical().show_rows(
+                                ui,
+                                height,
+                                queue.len(),
+                                |ui, range| {
+                                    let first = range.start;
+                                    for index in range {
+                                        let (r, response) = ui.allocate_exact_size(
+                                            Vec2::new(220., height),
+                                            Sense::click_and_drag(),
+                                        );
+                                        centers[index] = r.center();
+                                        queue_drag(&response, index, &queue[index]);
+                                        if response.clicked() {
+                                            clicked = Some(index);
+                                        }
+                                    }
+                                    moved = queue_drop(ui, first, height, &queue, Color32::WHITE);
+                                },
+                            );
+                        });
+                    });
+                }
+                assert_eq!(moved, (from != to).then_some((from, to)));
+                assert_eq!(clicked, (from == to).then_some(from));
+            }
+        }
     }
 
     #[test]

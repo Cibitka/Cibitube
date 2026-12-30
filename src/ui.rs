@@ -455,9 +455,12 @@ pub fn icon_button(ui: &mut Ui, glyph: Icon, label: &str, size: f32, selected: b
             t.on_surface_variant
         };
         if down || response.hovered() {
+            let radius = size * 0.48;
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(response.id.with("pet-radius"), radius));
             ui.painter().circle_filled(
                 rect.center(),
-                size * 0.48,
+                radius,
                 if down { t.pressed } else { t.hover },
             );
         }
@@ -529,6 +532,8 @@ pub fn action_enabled(ui: &mut Ui, label: &str, primary: bool, enabled: bool) ->
             .min_size(Vec2::new(0., 36.)),
     );
     if response.hovered() || response.is_pointer_button_down_on() {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(response.id.with("pet-radius"), shape::ITEM));
         ui.painter().rect_stroke(
             response.rect,
             shape::ITEM,

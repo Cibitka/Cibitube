@@ -50,11 +50,7 @@ impl Write for MpvPipe {
     }
 }
 
-struct PreparedStream {
-    source: String,
-    requested_at: Instant,
-    direct_url: Option<String>,
-}
+mod prefetch;
 
 #[derive(Clone)]
 pub enum PlaybackEvent {
@@ -70,8 +66,7 @@ pub struct AudioPlayer {
     gain: Mutex<(f64, f64)>,
     audio_filters: Mutex<Option<(bool, bool, bool)>>,
     audio_pulse: Arc<Mutex<(f32, Instant)>>,
-    prepared_stream: Arc<Mutex<Option<PreparedStream>>>,
-    preparing_stream: Arc<AtomicBool>,
+    prefetch: prefetch::Prefetch,
     process: Child,
     cmd_tx: mpsc::Sender<String>,
     #[allow(dead_code)]
@@ -414,8 +409,7 @@ impl AudioPlayer {
             gain: Mutex::new((volume, 1.0)),
             audio_filters: Mutex::new(None),
             audio_pulse,
-            prepared_stream: Arc::new(Mutex::new(None)),
-            preparing_stream: Arc::new(AtomicBool::new(false)),
+            prefetch: Default::default(),
             process,
             cmd_tx,
             sock_path,
@@ -437,59 +431,8 @@ impl AudioPlayer {
         !self.mpv_died.load(Ordering::SeqCst)
     }
 
-    pub fn prepare_stream(&self, url: String) -> bool {
-        let Ok(mut slot) = self.prepared_stream.lock() else {
-            return false;
-        };
-        if slot.as_ref().is_some_and(|entry| {
-            entry.source == url && entry.requested_at.elapsed() < Duration::from_secs(120)
-        }) {
-            return true;
-        }
-        if self.preparing_stream.swap(true, Ordering::SeqCst) {
-            return false;
-        }
-        *slot = Some(PreparedStream {
-            source: url.clone(),
-            requested_at: Instant::now(),
-            direct_url: None,
-        });
-        let cache = Arc::clone(&self.prepared_stream);
-        let busy = Arc::clone(&self.preparing_stream);
-        tokio::task::spawn_blocking(move || {
-            let executable = Self::resolve_ytdl_binary().unwrap_or_else(|| PathBuf::from("yt-dlp"));
-            let direct_url = crate::background_command(executable)
-                .args([
-                    "--no-playlist",
-                    "--no-warnings",
-                    "--socket-timeout",
-                    "8",
-                    "--extractor-retries",
-                    "0",
-                    "--js-runtimes",
-                    "node",
-                    "-f",
-                    "bestaudio[protocol=https]",
-                    "--get-url",
-                    "--",
-                ])
-                .arg(&url)
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .and_then(|output| String::from_utf8(output.stdout).ok())
-                .map(|output| output.trim().to_owned())
-                .filter(|output| {
-                    output.starts_with("https://") && !output.contains(char::is_whitespace)
-                });
-            if let Ok(mut slot) = cache.lock() {
-                if let Some(entry) = slot.as_mut().filter(|entry| entry.source == url) {
-                    entry.direct_url = direct_url;
-                }
-            }
-            busy.store(false, Ordering::SeqCst);
-        });
-        true
+    pub fn prepare_streams(&mut self, sources: Vec<String>) {
+        self.prefetch.schedule(sources);
     }
 
     pub fn set_audio_processing(&self, normalize: bool, skip_silence: bool, ambient: bool) {
@@ -520,24 +463,14 @@ impl AudioPlayer {
         self.load_url(url, start_gain, false);
     }
 
-    pub fn discard_prepared_stream(&self) {
-        if let Ok(mut slot) = self.prepared_stream.lock() {
-            *slot = None;
-        }
+    pub fn discard_prepared_stream(&mut self) {
+        self.prefetch = Default::default();
     }
 
     pub fn load_url(&self, url: &str, start_gain: f64, paused: bool) {
         let request = self.load_request.fetch_add(2, Ordering::SeqCst) + 2;
         self.set_fade_gain(start_gain);
-        let prepared = self.prepared_stream.lock().ok().and_then(|mut slot| {
-            if slot.as_ref().is_some_and(|entry| entry.source == url) {
-                slot.take()
-                    .filter(|entry| entry.requested_at.elapsed() < Duration::from_secs(120))
-                    .and_then(|entry| entry.direct_url)
-            } else {
-                None
-            }
-        });
+        let prepared = self.prefetch.lookup(url);
         let cmd = serde_json::json!({
             "command": ["loadfile", prepared.as_deref().unwrap_or(url), "replace"],
             "request_id": request
@@ -696,8 +629,24 @@ mod tests {
         }
 
         let files = tempfile::tempdir().unwrap();
+        let wav = silence(1);
+        let audio = files.path().join("silence.wav");
+        std::fs::write(&audio, wav).unwrap();
+
+        let player = AudioPlayer::with_volume(0.0).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        assert!(!player.info.lock().unwrap().is_playing);
+        let missing = files.path().join("missing.wav");
+        player.play_url(missing.to_str().unwrap(), 1.0);
+        assert!(matches!(wait_for_event(&player), PlaybackEvent::Failed(_)));
+        player.play_url(missing.to_str().unwrap(), 1.0);
+        player.play_url(audio.to_str().unwrap(), 1.0);
+        assert!(matches!(wait_for_event(&player), PlaybackEvent::Ended));
+    }
+
+    fn silence(seconds: usize) -> Vec<u8> {
         let mut wav = Vec::new();
-        let silence = [0; 16_000];
+        let silence = vec![0u8; 16_000 * seconds];
         wav.extend(b"RIFF");
         wav.extend((36 + silence.len() as u32).to_le_bytes());
         wav.extend(b"WAVEfmt ");
@@ -711,17 +660,52 @@ mod tests {
         wav.extend(b"data");
         wav.extend((silence.len() as u32).to_le_bytes());
         wav.extend(silence);
-        let audio = files.path().join("silence.wav");
-        std::fs::write(&audio, wav).unwrap();
-
-        let player = AudioPlayer::with_volume(0.0).unwrap();
-        thread::sleep(Duration::from_millis(150));
-        assert!(!player.info.lock().unwrap().is_playing);
-        let missing = files.path().join("missing.wav");
-        player.play_url(missing.to_str().unwrap(), 1.0);
-        assert!(matches!(wait_for_event(&player), PlaybackEvent::Failed(_)));
-        player.play_url(missing.to_str().unwrap(), 1.0);
-        player.play_url(audio.to_str().unwrap(), 1.0);
-        assert!(matches!(wait_for_event(&player), PlaybackEvent::Ended));
+        wav
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires mpv, local IPC and loopback"]
+    async fn switch_latency_with_synthetic_audio() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = server.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                if stream.read(&mut buf).await.unwrap_or_default() == 0 {
+                    continue;
+                }
+                let wav = silence(10);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _=stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",wav.len()).as_bytes()).await;
+                let _ = stream.write_all(&wav).await;
+            }
+        });
+        let mut player = AudioPlayer::with_volume(0.).unwrap();
+        let urls: Vec<_> = (0..3).map(|i| format!("http://{addr}/{i}.wav")).collect();
+        for mode in ["direct", "buffered", "replay"] {
+            if mode == "buffered" {
+                player.prepare_streams(urls.clone());
+                tokio::time::timeout(Duration::from_secs(8), player.prefetch.join())
+                    .await
+                    .unwrap();
+                task.abort();
+            }
+            let mut timings = Vec::new();
+            for url in &urls {
+                let start = Instant::now();
+                player.play_url(url, 1.);
+                loop {
+                    if let Some(event) = player.playback_event() {
+                        assert!(matches!(event, PlaybackEvent::Loaded));
+                        timings.push(start.elapsed().as_millis());
+                        break;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(4));
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            println!("{mode} to mpv file-loaded (ms): {timings:?}");
+        }
     }
 }

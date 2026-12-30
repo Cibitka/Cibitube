@@ -184,14 +184,7 @@ impl MetrolistApp {
             Sense::hover(),
         );
         let mark = Pos2::new(brand.left() + 24., brand.center().y);
-        let logo = if self.settings.dynamic_icon_colors && !t.appearance.cover_accent {
-            self.current_track()
-                .and_then(|track| self.track_cover(ui.ctx(), track))
-                .and_then(|cover| crate::theme::artwork_seed(ui.ctx(), cover.uri()?))
-                .map_or(t.primary, |seed| t.artwork_icon(ui.ctx(), seed))
-        } else {
-            t.primary
-        };
+        let logo = t.primary;
         Self::draw_vector_logo(
             ui.painter(),
             Rect::from_center_size(mark, Vec2::splat(29.)),
@@ -203,7 +196,7 @@ impl MetrolistApp {
                 Align2::LEFT_CENTER,
                 "Cibitube",
                 ui::heading(22.),
-                t.on_surface,
+                logo,
             );
         }
         ui.add_space(if short { 0. } else { space::LG });
@@ -460,17 +453,22 @@ impl MetrolistApp {
             return;
         }
         let mut selection = None;
+        let mut movement = None;
         let t = self.theme;
         ui.spacing_mut().item_spacing.y = space::XS;
         egui::ScrollArea::vertical()
             .id_salt("compact-up-next")
             .auto_shrink([false, false])
             .show_rows(ui, 54., self.queue.len(), |ui, range| {
+                let first = range.start;
                 for index in range {
                     let track = &self.queue[index];
                     let current = self.current_index == Some(index);
-                    let (r, resp) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 54.), Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 54.),
+                        Sense::click_and_drag(),
+                    );
+                    tracks::queue_drag(&resp, index, track);
                     let label = format!("{} — {}", track.title, track.artist);
                     ui::describe(ui, &resp, &label, Some(current));
                     if current || resp.hovered() {
@@ -516,8 +514,11 @@ impl MetrolistApp {
                         selection = Some(index);
                     }
                 }
+                movement = tracks::queue_drop(ui, first, 54., &self.queue, t.primary);
             });
-        if let Some(index) = selection {
+        if let Some((from, to)) = movement {
+            self.move_queue_entry(from, to);
+        } else if let Some(index) = selection {
             self.current_index = Some(index);
             self.play_track(self.queue[index].clone());
             self.save_queue_state();

@@ -509,6 +509,12 @@ impl MetrolistApp {
                 } else if self.playlists.is_empty() {
                     if signed_in {
                         ui.label(text("Плейлисты ещё не загружены."));
+                        if self.oauth.is_some()
+                            && ui::action(ui, text("Открыть настройки аккаунта"), false).clicked()
+                        {
+                            self.settings_menu_tab = 1;
+                            self.active_tab = ActiveTab::Settings;
+                        }
                         if ui::action(ui, text("Синхронизировать плейлисты"), true).clicked()
                         {
                             self.sync_playlists();

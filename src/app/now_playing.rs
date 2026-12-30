@@ -209,19 +209,12 @@ impl MetrolistApp {
             return;
         }
         let mut r = Rect::from_center_size(region.center(), Vec2::splat(side));
-        let high = track
-            .thumbnail_url
-            .as_deref()
-            .filter(|url| url.starts_with("https://"))
-            .map(InnertubeClient::upgrade_thumbnail_quality)
-            .map(egui::Image::new)
-            .filter(|cover| {
-                cover
-                    .load_for_size(ui.ctx(), r.size())
-                    .is_ok_and(|texture| texture.size().is_some())
-            });
-        let image = high.or_else(|| self.track_cover(ui.ctx(), track));
-        let radius = self.settings.album_art_rounding.clamp(0., side * 0.5);
+        let image = self.track_cover(ui.ctx(), track);
+        let radius = self
+            .settings
+            .full_cover_radius
+            .unwrap_or(self.settings.album_art_rounding)
+            .clamp(0., side * 0.5);
         if let Some(mut cover) = image {
             if let Some(size) = cover
                 .load_for_size(ui.ctx(), r.size())
@@ -242,8 +235,7 @@ impl MetrolistApp {
                     if let Some((texture, rect, tint)) =
                         self.paint_cover_ambient(ui.ctx(), &cover, info.is_playing, r)
                     {
-                        let clip = region.expand(32.).intersect(ui.clip_rect());
-                        ui.painter().with_clip_rect(clip).image(
+                        ui.painter().image(
                             texture.id(),
                             rect,
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),

@@ -332,7 +332,7 @@ pub struct MetrolistApp {
     sync_writer: crate::sync::SyncWriter,
     pub(crate) pending_sync_save: Option<mpsc::Receiver<Result<(), String>>>,
     playback_start_deadline: Option<std::time::Instant>,
-    prefetched_track: Option<String>,
+    prefetch_plan: Option<(Vec<String>, std::time::Instant)>,
 
     // Updater State
     pub(crate) update_info: Option<crate::updater::UpdateInfo>,
@@ -468,7 +468,7 @@ impl MetrolistApp {
             sync_writer: crate::sync::SyncWriter::new(),
             pending_sync_save: None,
             playback_start_deadline: None,
-            prefetched_track: None,
+            prefetch_plan: None,
             update_info: None,
             is_checking_update: true,
             install_after_check: false,
@@ -834,7 +834,7 @@ impl MetrolistApp {
         self.playback_retries = 0;
         self.playback_needs_restart = false;
         self.playback_start_deadline = None;
-        self.prefetched_track = None;
+        self.prefetch_plan = None;
         self.pending_resume = Some((position.max(0.0), paused));
         self.load_track_lyrics(&track);
         if !self.start_track_audio(&track) {
@@ -849,7 +849,7 @@ impl MetrolistApp {
         self.pending_resume = None;
         self.playback_needs_restart = false;
         self.playback_start_deadline = None;
-        self.prefetched_track = None;
+        self.prefetch_plan = None;
 
         // Update library history
         self.library.add_history(track.clone());
@@ -2821,6 +2821,18 @@ impl eframe::App for MetrolistApp {
                     match result {
                         Ok((cookie, accounts)) => {
                             self.reset_youtube_library();
+                            // Switch only after validating the explicitly requested Music session.
+                            // Preserve the Google profile so switching back does not require consent.
+                            if let Some(profile) = self.settings.google_oauth.take() {
+                                self.oauth = None;
+                                if !profile.slot.is_empty() {
+                                    self.settings
+                                        .other_google_accounts
+                                        .retain(|p| p.slot != profile.slot);
+                                    self.settings.other_google_accounts.push(profile);
+                                }
+                            }
+                            self.youtube_login_error = None;
                             self.settings.google_cookie = cookie;
                             if let Some(account) = accounts.first() {
                                 self.settings.auth_user_index = account.auth_user;
@@ -2954,22 +2966,31 @@ impl eframe::App for MetrolistApp {
             None => {}
         }
 
-        if self.current_index.is_some() && self.repeat_mode != 2 {
-            if let Some(next) = self.next_track_index().and_then(|i| self.queue.get(i)) {
-                if self.prefetched_track.as_ref() != Some(&next.id) {
+        let playing = self.player.info.try_lock().map(|info| info.is_playing).ok();
+        if let Some(playing) = playing {
+            let upcoming = upcoming_indices(self.queue.len(), self.current_index, self.repeat_mode)
+                .into_iter()
+                .flatten()
+                .filter(|_| self.playback_loaded && playing)
+                .map(|i| &self.queue[i]);
+            if self.prefetch_plan.as_ref().is_none_or(|(ids, time)| {
+                !ids.iter().eq(upcoming.clone().map(|track| &track.id))
+                    || (!ids.is_empty() && time.elapsed().as_secs() >= 90)
+            }) {
+                let mut ids = Vec::new();
+                let mut sources = Vec::new();
+                for next in upcoming {
+                    ids.push(next.id.clone());
                     if let Some(cover) = self.track_cover(ctx, next) {
                         let _ = cover.load_for_size(ctx, Vec2::splat(52.0));
                     }
-                    let remote = !next.id.starts_with("local:")
-                        && self.find_local_track_file(next).is_none();
-                    if !remote
-                        || self
-                            .player
-                            .prepare_stream(format!("https://www.youtube.com/watch?v={}", next.id))
+                    if !next.id.starts_with("local:") && self.find_local_track_file(next).is_none()
                     {
-                        self.prefetched_track = Some(next.id.clone());
+                        sources.push(format!("https://www.youtube.com/watch?v={}", next.id));
                     }
                 }
+                self.prefetch_plan = Some((ids, std::time::Instant::now()));
+                self.player.prepare_streams(sources);
             }
         }
 
@@ -3083,7 +3104,7 @@ impl MetrolistApp {
     fn clear_queue(&mut self, stop: bool) {
         self.wave_request = self.wave_request.wrapping_add(1);
         self.wave_busy = false;
-        self.prefetched_track = None;
+        self.prefetch_plan = None;
         if !stop {
             if let Some(current) = self.current_index {
                 self.queue.truncate(current + 1);
@@ -3117,7 +3138,7 @@ impl MetrolistApp {
             i if to <= i && i < from => i + 1,
             i => i,
         });
-        self.prefetched_track = None;
+        self.prefetch_plan = None;
         self.save_queue_state();
     }
 
@@ -3127,7 +3148,7 @@ impl MetrolistApp {
             .map_or(0, |index| index + 1)
             .min(self.queue.len());
         self.queue.insert(insert_at, track);
-        self.prefetched_track = None;
+        self.prefetch_plan = None;
         self.save_queue_state();
     }
 
@@ -3438,4 +3459,25 @@ fn playback_fallback_file(
         })
         .ok_or("yt-dlp did not produce an audio file")?;
     Ok((directory, path))
+}
+
+fn upcoming_indices(len: usize, current: Option<usize>, repeat: usize) -> [Option<usize>; 3] {
+    std::array::from_fn(|i| {
+        let start = current?;
+        let offset = i + 1;
+        if start >= len || repeat == 2 || offset >= len {
+            return None;
+        }
+        let index = start + offset;
+        (index < len || repeat == 1).then(|| index % len)
+    })
+}
+
+#[test]
+fn prefetch_follows_queue_and_repeat() {
+    assert_eq!(upcoming_indices(5, Some(0), 0), [Some(1), Some(2), Some(3)]);
+    assert_eq!(upcoming_indices(5, Some(3), 0), [Some(4), None, None]);
+    assert_eq!(upcoming_indices(3, Some(2), 1), [Some(0), Some(1), None]);
+    assert_eq!(upcoming_indices(4, Some(2), 2), [None; 3]);
+    assert_eq!(upcoming_indices(0, None, 1), [None; 3]);
 }

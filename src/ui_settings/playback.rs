@@ -94,17 +94,6 @@ impl MetrolistApp {
         if ambient_changed {
             self.settings.save();
         }
-
-        ui.add_space(4.0);
-        if ui
-            .checkbox(
-                &mut self.settings.dynamic_icon_colors,
-                text("Подбирать цвет логотипа по обложке"),
-            )
-            .changed()
-        {
-            self.settings.save();
-        }
     }
 
     pub(super) fn player_settings(&mut self, ui: &mut Ui) {
@@ -251,6 +240,28 @@ impl MetrolistApp {
                     self.settings.album_art_rounding = r;
                     self.settings.save();
                 }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(text("Углы большой обложки в полноэкранном плеере"));
+            let mut radius = self
+                .settings
+                .full_cover_radius
+                .unwrap_or(self.settings.album_art_rounding);
+            if ui
+                .add(
+                    egui::Slider::new(&mut radius, 0.0..=160.0)
+                        .integer()
+                        .suffix(" px"),
+                )
+                .changed()
+            {
+                self.settings.full_cover_radius = Some(radius);
+                self.settings.save();
+            }
+            if ui.button(text("Сброс")).clicked() {
+                self.settings.full_cover_radius = None;
+                self.settings.save();
             }
         });
     }

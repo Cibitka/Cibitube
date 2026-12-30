@@ -143,6 +143,62 @@ impl Cover {
 
 /// Called on blocking workers. A corrupt or exceptionally large embedded
 /// image must not stall rendering or allocate an unbounded texture.
+// Trim only matched, nearly black borders. Do not treat a dark cover as padding.
+fn artwork_bounds(img: &image::RgbaImage) -> (u32, u32, u32, u32) {
+    let (w, h) = img.dimensions();
+    let border = |vertical: bool| {
+        let (length, span) = if vertical { (w, h) } else { (h, w) };
+        let dark = |n| {
+            (0..span).step_by((span / 96).max(1) as usize).all(|i| {
+                let pixel = if vertical {
+                    img.get_pixel(n, i)
+                } else {
+                    img.get_pixel(i, n)
+                };
+                pixel[3] < 12 || pixel.0[..3].iter().all(|c| *c <= 24)
+            })
+        };
+        let limit = length * 2 / 5;
+        let n = (0..limit)
+            .take_while(|i| dark(*i) && dark(length - 1 - *i))
+            .count() as u32;
+        if n >= 2 && n < limit {
+            n
+        } else {
+            0
+        }
+    };
+    let x = border(true);
+    let y = border(false);
+    (x, y, w - 2 * x, h - 2 * y)
+}
+
+fn enhance(img: image::RgbaImage, side: u32) -> image::RgbaImage {
+    let (x, y, w, h) = artwork_bounds(&img);
+    let src = image::imageops::crop_imm(&img, x, y, w, h);
+    let edge = w.max(h);
+    let target = if edge < 160 {
+        side.min((edge * 4).min(512))
+    } else {
+        edge.min(side)
+    };
+    if target == edge && x == 0 && y == 0 {
+        return img;
+    }
+    let scale = |v: u32| ((v * target + edge / 2) / edge).max(1);
+    let resized = image::imageops::resize(
+        &*src,
+        scale(w),
+        scale(h),
+        image::imageops::FilterType::Lanczos3,
+    );
+    if target > edge {
+        image::imageops::unsharpen(&resized, 1.1, 5)
+    } else {
+        resized
+    }
+}
+
 fn decode<R: std::io::BufRead + std::io::Seek>(
     mut input: image::ImageReader<R>,
     side: u32,
@@ -152,14 +208,10 @@ fn decode<R: std::io::BufRead + std::io::Seek>(
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(96 << 20);
     input.limits(limits);
-    let mut image = input.decode().ok()?;
-    if image.width().max(image.height()) > side {
-        image = image.thumbnail(side, side);
-    }
+    let image = enhance(input.decode().ok()?.into_rgba8(), side);
     let size = [image.width() as usize, image.height() as usize];
     Some(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
-        size,
-        &image.into_rgba8(),
+        size, &image,
     )))
 }
 
@@ -340,7 +392,16 @@ impl BytesLoader for CoverLoader {
         let uri = uri.to_owned();
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            let result = match Self::fetch(&client, &uri).await {
+            let high = crate::innertube::InnertubeClient::upgrade_thumbnail_quality(&uri);
+            let first = if high != uri && uri.starts_with("https://") {
+                match Self::fetch(&client, &high).await {
+                    Ok(cover @ Cover::Ready { .. }) => Ok(cover),
+                    _ => Self::fetch(&client, &uri).await,
+                }
+            } else {
+                Self::fetch(&client, &uri).await
+            };
+            let result = match first {
                 Err(error)
                     if error.is_connect()
                         || error.is_timeout()
@@ -376,6 +437,17 @@ impl BytesLoader for CoverLoader {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn padded_portrait_and_tiny_art() {
+        let mut img = image::RgbaImage::from_pixel(120, 80, image::Rgba([0, 0, 0, 255]));
+        for y in 0..80 {
+            for x in 30..90 {
+                img.put_pixel(x, y, image::Rgba([50, 80, 120, 255]));
+            }
+        }
+        assert_eq!(super::enhance(img, 800).dimensions(), (240, 320));
+    }
+
     use super::*;
 
     fn insert(cache: &mut CoverCache, uri: &str, size: usize) {

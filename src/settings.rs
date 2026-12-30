@@ -39,7 +39,6 @@ pub struct AppSettings {
     pub(crate) appearance: crate::theme::Appearance,
     pub high_refresh_rate: bool,
     pub landscape_scaling: bool,
-    pub dynamic_icon_colors: bool,
     pub density_scale: f32,
 
     // 3. Мини-плеер
@@ -53,11 +52,14 @@ pub struct AppSettings {
     pub new_player_design: bool,
     pub player_bg_style: usize,
     pub hide_player_thumbnail: bool,
+    // Previous versions persisted false even if the user never opened settings.
+    #[serde(rename = "square_cover")]
     pub crop_album_art: bool,
     pub player_buttons_color_style: usize,
     pub slider_style: usize,
     pub show_remaining_time: bool,
     pub album_art_rounding: f32,
+    pub full_cover_radius: Option<f32>,
 
     // 5. Текст песни
     pub lyrics_position: usize,
@@ -182,7 +184,6 @@ impl Default for AppSettings {
             appearance: Default::default(),
             high_refresh_rate: true,
             landscape_scaling: false,
-            dynamic_icon_colors: true,
             density_scale: 1.0,
 
             new_mini_player_design: true,
@@ -194,11 +195,12 @@ impl Default for AppSettings {
             new_player_design: true,
             player_bg_style: 0,
             hide_player_thumbnail: false,
-            crop_album_art: false,
+            crop_album_art: true,
             player_buttons_color_style: 0,
             slider_style: 0,
             show_remaining_time: false,
             album_art_rounding: 8.0,
+            full_cover_radius: None,
 
             lyrics_position: 0,
             lyrics_respect_artist_position: true,

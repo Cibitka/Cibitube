@@ -271,33 +271,6 @@ impl Theme {
         }
     }
 
-    /// Tint just the brand mark. This preference never overrides the user's theme.
-    pub fn artwork_icon(self, ctx: &egui::Context, seed: [u8; 3]) -> Color32 {
-        if seed == self.seed {
-            return self.primary;
-        }
-        let id = egui::Id::new("cibitube.artwork.icon");
-        let light = self.mode == Mode::Light;
-        let key = (seed, light);
-        if let Some((_, color)) = ctx
-            .data(|d| d.get_temp::<(([u8; 3], bool), Color32)>(id))
-            .filter(|(k, _)| *k == key)
-        {
-            return color;
-        }
-        let [r, g, b] = seed;
-        let source = Hct::new(Rgb::new(r, g, b));
-        let color: Rgb = Hct::from(
-            source.get_hue(),
-            source.get_chroma().min(66.),
-            if light { 34. } else { 80. },
-        )
-        .into();
-        let ink = Color32::from_rgb(color.red, color.green, color.blue);
-        ctx.data_mut(|d| d.insert_temp(id, (key, ink)));
-        ink
-    }
-
     pub fn black_player(self, ctx: &egui::Context) -> Self {
         let id = egui::Id::new("black-player-theme");
         let value = Appearance {
